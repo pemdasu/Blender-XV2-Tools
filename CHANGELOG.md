@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1
+
+### Fixed
+
+- EMD export now reads UV channels by slot order, so editing the second UV map no longer copies its coordinates into the first channel.
+
 ## 1.2.0
 
 ### Added
