@@ -86,12 +86,10 @@ def _collect_vertex_data_for_material(
     mesh.calc_loop_triangles()
     calc_split_normals(mesh)
 
-    # Prefer the active render UV for the primary channel; fallback to the first slot.
-    uv_layer = mesh.uv_layers.active or (mesh.uv_layers[0] if mesh.uv_layers else None)
-    uv2_layer = None
-    if len(mesh.uv_layers) > 1:
-        # Use second slot explicitly; if only one map exists, UV2 remains unset.
-        uv2_layer = mesh.uv_layers[1]
+    # Slot order, not the UI-active map: picking UVMap_2 to edit it must not
+    # send its coordinates to the first channel.
+    uv_layer = mesh.uv_layers[0] if mesh.uv_layers else None
+    uv2_layer = mesh.uv_layers[1] if len(mesh.uv_layers) > 1 else None
     color_layer = mesh.color_attributes[0] if mesh.color_attributes else None
 
     vertices: list[EMD_Vertex] = []
