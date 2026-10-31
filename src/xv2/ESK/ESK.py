@@ -1,4 +1,5 @@
 import math
+import secrets
 import struct
 
 import bpy
@@ -6,11 +7,8 @@ import mathutils
 
 from ...utils import read_cstring
 from ...utils.binary import i16, u16, u32, u64
-from ..consts import (
-    ESK_SIGNATURE,
-    SOURCE_ROOT_MATRIX_PROP,
-    SOURCE_ROOT_NAME_PROP,
-)
+from ..consts import ESK_SIGNATURE
+from ..props import to_s32
 
 DEFAULT_BONE_EXTRA_BYTES = b"\x00\x00\x00\x00\xff\xff\x00\x00"
 
@@ -49,47 +47,37 @@ def _flatten_matrix(matrix: mathutils.Matrix) -> list[float]:
     return [float(matrix[row][col]) for row in range(4) for col in range(4)]
 
 
-def _matrix_from_prop(value) -> mathutils.Matrix | None:
-    if value is None:
+def rest_scale_matrix(bone: "bpy.types.Bone | None") -> mathutils.Matrix | None:
+    """The rest scale an edit bone cannot hold, as a matrix. None when it is 1."""
+    if bone is None:
         return None
-    try:
-        items = [float(item) for item in value]
-    except (TypeError, ValueError):
+    scale = mathutils.Vector(bone.xv2_bone.rest_scale)
+    if all(abs(value - 1.0) <= 1e-6 for value in scale):
         return None
-    if len(items) != 16:
-        return None
-    return mathutils.Matrix(
-        (
-            (items[0], items[1], items[2], items[3]),
-            (items[4], items[5], items[6], items[7]),
-            (items[8], items[9], items[10], items[11]),
-            (items[12], items[13], items[14], items[15]),
-        )
-    )
+    return mathutils.Matrix.Diagonal(scale).to_4x4()
 
 
-def get_source_root_matrix(arm_obj: bpy.types.Object) -> mathutils.Matrix | None:
-    arm_data = getattr(arm_obj, "data", None)
-    if arm_data is None:
-        return None
-    return _matrix_from_prop(arm_data.get(SOURCE_ROOT_MATRIX_PROP))
-
-
-def get_source_root_name(arm_obj: bpy.types.Object) -> str | None:
-    arm_data = getattr(arm_obj, "data", None)
-    if arm_data is None:
-        return None
-    root_name = str(arm_data.get(SOURCE_ROOT_NAME_PROP, "")).strip()
-    return root_name or None
+def new_skeleton_id() -> int:
+    return secrets.randbits(64) or 1
 
 
 def store_source_skeleton(arm_obj: bpy.types.Object, esk: ESK_File) -> None:
-    arm_data = getattr(arm_obj, "data", None)
-    if arm_data is None or not esk.bones:
+    if not esk.bones:
         return
+    props = arm_obj.xv2_armature
+    props.root_name = esk.bones[0].name or arm_obj.name
+    props.root_matrix = _flatten_matrix(esk.bones[0].matrix)
 
-    arm_data[SOURCE_ROOT_NAME_PROP] = str(esk.bones[0].name or arm_obj.name)
-    arm_data[SOURCE_ROOT_MATRIX_PROP] = _flatten_matrix(esk.bones[0].matrix)
+
+def store_esk_header(arm_obj: bpy.types.Object, esk: ESK_File, template_path: str) -> None:
+    props = arm_obj.xv2_armature
+    props.esk_template_path = template_path
+    props.esk_version = esk.version
+    props.esk_i10 = esk.i_10
+    props.esk_i12 = to_s32(esk.i_12)
+    props.esk_i24 = to_s32(esk.i_24)
+    props.skeleton_flag = esk.skeleton_flag
+    props.skeleton_id = str(int(esk.skeleton_id))
 
 
 def parse_esk_bytes(data: bytes) -> ESK_File:

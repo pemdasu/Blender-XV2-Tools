@@ -18,7 +18,6 @@ from .FMP import (
     resolve_optional_asset_path,
     sanitize_name,
     serialize_instance_data,
-    serialize_visual_lods,
     to_blender_axis,
     to_json_string,
 )
@@ -90,37 +89,26 @@ def _move_object_tree_to_collection(
         target_collection.objects.link(obj)
 
 
-def _set_subpart_props(
-    collider_empty: bpy.types.Object,
-    prefix: str,
-    subpart,
-) -> None:
-    if subpart is None:
-        return
-
-    collider_empty[f"{prefix}_i_00"] = int(subpart.i_00)
-    collider_empty[f"{prefix}_i_02"] = int(subpart.i_02)
-    collider_empty[f"{prefix}_i_04"] = int(subpart.i_04)
-    collider_empty[f"{prefix}_i_06"] = int(subpart.i_06)
-    collider_empty[f"{prefix}_i_08"] = int(subpart.i_08)
-    collider_empty[f"{prefix}_mass"] = float(subpart.mass)
-    collider_empty[f"{prefix}_f_16"] = float(subpart.f_16)
-    collider_empty[f"{prefix}_f_20"] = float(subpart.f_20)
-    collider_empty[f"{prefix}_f_24"] = float(subpart.f_24)
-    collider_empty[f"{prefix}_f_28"] = float(subpart.f_28)
-    collider_empty[f"{prefix}_f_32"] = float(subpart.f_32)
-    collider_empty[f"{prefix}_f_36"] = float(subpart.f_36)
-    collider_empty[f"{prefix}_f_40"] = float(subpart.f_40)
-    collider_empty[f"{prefix}_f_44"] = float(subpart.f_44)
-    collider_empty[f"{prefix}_f_48"] = float(subpart.f_48)
-    collider_empty[f"{prefix}_f_52"] = float(subpart.f_52)
-    collider_empty[f"{prefix}_width_x"] = float(subpart.width[0])
-    collider_empty[f"{prefix}_width_y"] = float(subpart.width[1])
-    collider_empty[f"{prefix}_width_z"] = float(subpart.width[2])
-    collider_empty[f"{prefix}_quat_x"] = float(subpart.quaternion[0])
-    collider_empty[f"{prefix}_quat_y"] = float(subpart.quaternion[1])
-    collider_empty[f"{prefix}_quat_z"] = float(subpart.quaternion[2])
-    collider_empty[f"{prefix}_quat_w"] = float(subpart.quaternion[3])
+def _set_subpart_props(target, subpart) -> None:
+    target.enabled = True
+    target.i_00 = subpart.i_00
+    target.i_02 = subpart.i_02
+    target.i_04 = subpart.i_04
+    target.i_06 = subpart.i_06
+    target.i_08 = subpart.i_08
+    target.mass = subpart.mass
+    target.f_16 = subpart.f_16
+    target.f_20 = subpart.f_20
+    target.f_24 = subpart.f_24
+    target.f_28 = subpart.f_28
+    target.f_32 = subpart.f_32
+    target.f_36 = subpart.f_36
+    target.f_40 = subpart.f_40
+    target.f_44 = subpart.f_44
+    target.f_48 = subpart.f_48
+    target.f_52 = subpart.f_52
+    target.width = subpart.width
+    target.quaternion = subpart.quaternion
 
 
 def _to_blender_point(position: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -217,14 +205,13 @@ def import_map_in_steps(
 
     map_root = bpy.data.objects.new(f"{map_name}_map", None)
     link_object(map_root)
-    map_root["fmp_source_path"] = str(path)
-    map_root["fmp_version"] = int(fmp.version)
-    map_root["fmp_i08"] = int(fmp.i_08)
-    map_root["fmp_i12"] = int(fmp.i_12)
-    map_root["fmp_i96_0"] = int(fmp.i_96[0])
-    map_root["fmp_i96_1"] = int(fmp.i_96[1])
-    map_root["fmp_i96_2"] = int(fmp.i_96[2])
-    map_root["fmp_i96_3"] = int(fmp.i_96[3])
+    root_props = map_root.xv2_map
+    root_props.role = "MAP"
+    root_props.source_path = str(path)
+    root_props.version = fmp.version
+    root_props.i_08 = fmp.i_08
+    root_props.i_12 = fmp.i_12
+    root_props.i_96 = fmp.i_96
 
     base_dir = Path(path).parent
     imported_any = False
@@ -269,7 +256,6 @@ def import_map_in_steps(
                 tuple,
                 str,
                 mathutils.Matrix,
-                str | None,
             ]
         ] = []
         for entity_index, entity in enumerate(object_data.entities):
@@ -321,9 +307,6 @@ def import_map_in_steps(
                 bool(tris_to_quads),
                 bool(split_submeshes),
             )
-            lods_json_str = (
-                to_json_string(serialize_visual_lods(entity)) if entity.visual is not None else None
-            )
             entity_entries.append(
                 (
                     int(entity_index),
@@ -339,13 +322,10 @@ def import_map_in_steps(
                         f"entity_{entity_index:03d}",
                     ),
                     to_blender_axis(entity.transform.matrix),
-                    lods_json_str,
                 )
             )
 
-        collider_entries: list[
-            tuple[int, object, object | None, str, mathutils.Matrix, str | None]
-        ] = []
+        collider_entries: list[tuple[int, object, object | None, str, mathutils.Matrix]] = []
         if import_colliders:
             for collider_index, collider in enumerate(object_data.collider_instances):
                 group_collider = None
@@ -358,19 +338,6 @@ def import_map_in_steps(
                 )
                 if not base_collider_name:
                     base_collider_name = f"{object_name}_collider_{collider_index:03d}"
-                havok_params_json = (
-                    to_json_string(
-                        [
-                            {
-                                "param1": int(param.param1),
-                                "param2": int(param.param2),
-                            }
-                            for param in collider.havok_group_parameters
-                        ]
-                    )
-                    if collider.havok_group_parameters
-                    else None
-                )
                 collider_entries.append(
                     (
                         int(collider_index),
@@ -378,7 +345,6 @@ def import_map_in_steps(
                         group_collider,
                         base_collider_name,
                         to_blender_axis(collider.matrix.matrix),
-                        havok_params_json,
                     )
                 )
 
@@ -392,15 +358,17 @@ def import_map_in_steps(
             link_object(object_empty)
             object_empty.parent = map_root
             object_empty.matrix_local = to_blender_axis(object_matrix)
-            object_empty["fmp_object_index"] = int(object_data.idx)
-            object_empty["fmp_object_name"] = object_data.name
-            object_empty["fmp_i_04"] = int(object_data.i_04)
-            object_empty["fmp_flags"] = int(object_data.flags)
-            object_empty["fmp_instance_index"] = int(instance_index)
-            object_empty["fmp_initial_entity_index"] = int(object_data.initial_entity_index)
-            object_empty["fmp_f_32"] = float(object_data.f_32)
+            object_props = object_empty.xv2_map
+            object_props.role = "OBJECT"
+            object_props.object_index = object_data.idx
+            object_props.object_name = object_data.name
+            object_props.object_i04 = object_data.i_04
+            object_props.flags = object_data.flags
+            object_props.instance_index = instance_index
+            object_props.initial_entity_index = object_data.initial_entity_index
+            object_props.f_32 = object_data.f_32
             if instance_data_json_str is not None:
-                object_empty["fmp_instance_data_json"] = instance_data_json_str
+                object_props.instance_data_json = instance_data_json_str
             if import_colliders and object_data.collider_instances:
                 imported_any = True
 
@@ -411,7 +379,6 @@ def import_map_in_steps(
                     group_collider,
                     base_collider_name,
                     collider_matrix_local,
-                    havok_params_json,
                 ) in collider_entries:
                     collider_name = (
                         f"{base_collider_name}_{instance_index:03d}"
@@ -422,27 +389,22 @@ def import_map_in_steps(
                     link_object(collider_empty)
                     collider_empty.parent = object_empty
                     collider_empty.matrix_local = collider_matrix_local
-                    collider_empty["fmp_collider_index"] = int(collider_index)
-                    collider_empty["fmp_collider_i20"] = int(collider.i_20)
-                    collider_empty["fmp_collider_i22"] = int(collider.i_22)
-                    collider_empty["fmp_collider_f24"] = float(collider.f_24)
-                    collider_empty["fmp_collider_f28"] = float(collider.f_28)
-                    collider_empty["fmp_collider_action_offset"] = int(collider.action_offset)
-
-                    if havok_params_json is not None:
-                        collider_empty["fmp_collider_havok_params_json"] = havok_params_json
+                    collider_props = collider_empty.xv2_map
+                    collider_props.role = "COLLIDER"
+                    collider_props.collider_index = collider_index
+                    collider_props.collider_i20 = collider.i_20
+                    collider_props.collider_i22 = collider.i_22
+                    collider_props.collider_f24 = collider.f_24
+                    collider_props.collider_f28 = collider.f_28
+                    collider_props.action_offset = collider.action_offset
+                    for param in collider.havok_group_parameters:
+                        item = collider_props.havok_params.add()
+                        item.param1 = param.param1
+                        item.param2 = param.param2
                     if collider.subpart1 is not None:
-                        _set_subpart_props(
-                            collider_empty,
-                            "fmp_collider_subpart1",
-                            collider.subpart1,
-                        )
+                        _set_subpart_props(collider_props.subpart1, collider.subpart1)
                     if collider.subpart2 is not None:
-                        _set_subpart_props(
-                            collider_empty,
-                            "fmp_collider_subpart2",
-                            collider.subpart2,
-                        )
+                        _set_subpart_props(collider_props.subpart2, collider.subpart2)
                     if import_collision_meshes and group_collider is not None:
                         collision_mesh_name = f"{base_collider_name}_collision"
                         mesh_cache_key = (collision_group_index, int(collider_index))
@@ -459,7 +421,7 @@ def import_map_in_steps(
                             mesh_data=collision_mesh_data,
                         )
                         if collision_mesh_obj is not None:
-                            collision_mesh_obj["fmp_collision_mesh"] = True
+                            collision_mesh_obj.xv2_map.role = "COLLISION_MESH"
                             fragment_group = None
                             for havok_entry in getattr(group_collider, "havok_entries", []):
                                 fragment_group = int(getattr(havok_entry, "fragment_group", 0))
@@ -472,10 +434,7 @@ def import_map_in_steps(
                             for collision_type in type_sources:
                                 if collision_type is None:
                                     continue
-                                collision_mesh_obj["fmp_collision_type"] = int(collision_type)
-                                collision_mesh_obj["fmp_collision_type_original"] = int(
-                                    collision_type
-                                )
+                                collision_mesh_obj.xv2_map.collision_type = collision_type
                                 break
 
             for (
@@ -489,7 +448,6 @@ def import_map_in_steps(
                 import_key,
                 entity_name,
                 entity_matrix_local,
-                lods_json_str,
             ) in entity_entries:
                 entity_empty_name = (
                     f"{object_name}_{entity_name}_entity_{entity_index:02d}_{instance_index:03d}"
@@ -500,26 +458,32 @@ def import_map_in_steps(
                 link_object(entity_empty)
                 entity_empty.parent = object_empty
                 entity_empty.matrix_local = entity_matrix_local
-                entity_empty["fmp_entity_index"] = int(entity_index)
-                entity_empty["fmp_entity_i04"] = int(entity.i_04)
-                entity_empty["fmp_lod_distance"] = float(lod.distance)
-                entity_empty["fmp_lod_index"] = int(lod_index)
-                entity_empty["fmp_nsk_file"] = str(lod.nsk_file)
-                entity_empty["fmp_emm_file"] = str(lod.emm_file)
-                entity_empty["fmp_emb_file"] = (
-                    str(entity.visual.emb_file) if entity.visual is not None else ""
-                )
-                if entity.visual is not None:
-                    entity_empty["fmp_visual_name"] = str(entity.visual.name)
-                    entity_empty["fmp_visual_i04"] = int(entity.visual.i_04)
-                    entity_empty["fmp_ema_file"] = str(entity.visual.ema_file)
-                    entity_empty["fmp_visual_i24"] = int(entity.visual.i_24)
-                    entity_empty["fmp_visual_i28"] = int(entity.visual.i_28)
-                    entity_empty["fmp_visual_i36"] = int(entity.visual.i_36)
-                    entity_empty["fmp_visual_f40"] = float(entity.visual.f_40)
-                    entity_empty["fmp_visual_f44"] = float(entity.visual.f_44)
-                    if lods_json_str is not None:
-                        entity_empty["fmp_lods_json"] = lods_json_str
+                entity_props = entity_empty.xv2_map
+                entity_props.role = "ENTITY"
+                entity_props.entity_index = entity_index
+                entity_props.entity_i04 = entity.i_04
+                entity_props.lod_distance = lod.distance
+                entity_props.lod_index = lod_index
+                entity_props.nsk_file = str(lod.nsk_file)
+                entity_props.emm_file = str(lod.emm_file)
+                visual = entity.visual
+                if visual is not None:
+                    entity_props.has_visual = True
+                    entity_props.visual_name = str(visual.name)
+                    entity_props.visual_i04 = visual.i_04
+                    entity_props.emb_file = str(visual.emb_file)
+                    entity_props.ema_file = str(visual.ema_file)
+                    entity_props.visual_i24 = visual.i_24
+                    entity_props.visual_i28 = visual.i_28
+                    entity_props.visual_i36 = visual.i_36
+                    entity_props.visual_f40 = visual.f_40
+                    entity_props.visual_f44 = visual.f_44
+                    for visual_lod_index, visual_lod in enumerate(visual.lods):
+                        item = entity_props.lods.add()
+                        item.index = visual_lod_index
+                        item.distance = visual_lod.distance
+                        item.nsk_file = str(visual_lod.nsk_file)
+                        item.emm_file = str(visual_lod.emm_file)
                 if import_key in nsk_import_failures:
                     continue
                 cached_entry = nsk_import_cache.get(import_key)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import bpy
 
 from ..EAN.importer import import_ean_data
+from ..props import to_s32
 from .EMA import ema_obj_to_ean, parse_ema
 
 
@@ -22,11 +23,11 @@ def import_ema_animations(
         preserve_bone_axes=preserve_bone_axes,
     )
     if armature is not None:
-        armature["ema_source_path"] = path
-        armature["ema_version"] = int(ema_file.version)
-        armature["ema_i20"] = int(ema_file.i_20)
-        armature["ema_i24"] = int(ema_file.i_24)
-        armature["ema_i28"] = int(ema_file.i_28)
+        props = armature.xv2_armature
+        props.ema_version = to_s32(ema_file.version)
+        props.ema_i20 = to_s32(ema_file.i_20)
+        props.ema_i24 = to_s32(ema_file.i_24)
+        props.ema_i28 = to_s32(ema_file.i_28)
     return armature
 
 

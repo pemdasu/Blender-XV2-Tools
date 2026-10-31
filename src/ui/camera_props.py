@@ -1,5 +1,5 @@
 import bpy
-from bpy.props import EnumProperty, FloatProperty, StringProperty
+from bpy.props import EnumProperty, StringProperty
 from mathutils import Matrix
 
 from ..utils.blender_compat import ensure_action_fcurve, find_action_fcurve
@@ -81,10 +81,6 @@ def _current_base_from_actions(context) -> str | None:
     return None
 
 
-def _update_fov_roll(self, context):
-    return
-
-
 def _check_parent(obj: bpy.types.Object, parent: bpy.types.Object) -> None:
     if obj.parent is parent:
         return
@@ -101,7 +97,6 @@ def _find_or_create_rig(cam_obj: bpy.types.Object, target: bpy.types.Object) -> 
     rig = bpy.data.objects.new("CameraRig", None)
     rig.empty_display_type = "PLAIN_AXES"
     rig.empty_display_size = 0.25
-    rig["ean_source"] = cam_obj.get("ean_source", "")
     bpy.context.collection.objects.link(rig)
     _check_parent(cam_obj, rig)
     _check_parent(target, rig)
@@ -242,14 +237,15 @@ class XV2_OT_cam_create_actions(bpy.types.Operator):
         target_obj.animation_data_create()
         target_obj.animation_data.action = target_action
 
-        # Make sure FOV/Roll curves exist on data action for the current frame
         frame = context.scene.frame_current
+        cam_obj.keyframe_insert("location", frame=frame)
+        target_obj.keyframe_insert("location", frame=frame)
         for prop_name in ("xv2_fov", "xv2_roll"):
             if not hasattr(cam_obj.data, prop_name):
                 continue
             value = getattr(cam_obj.data, prop_name)
             fc = ensure_action_fcurve(data_action, cam_obj.data, prop_name)
-            fc.keyframe_points.insert(frame, value, options={"REPLACE"})
+            fc.keyframe_points.insert(frame, value)
 
         # Update selection
         context.scene.xv2_cam_props.xv2_cam_anim = base
@@ -315,21 +311,6 @@ class XV2_OT_cam_rename_actions(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class CameraFOVRollProperties(bpy.types.PropertyGroup):
-    xv2_fov: FloatProperty(
-        name="XV2 FOV (deg)",
-        description="XV2 vertical FOV in degrees",
-        default=40.0,
-        update=_update_fov_roll,
-    )  # type: ignore
-    xv2_roll: FloatProperty(
-        name="XV2 Roll (deg)",
-        description="XV2 roll in degrees",
-        default=0.0,
-        update=_update_fov_roll,
-    )  # type: ignore
-
-
 class DATA_PT_xv2_camera_actions(bpy.types.Panel):
     bl_label = "XV2 Camera"
     bl_space_type = "PROPERTIES"
@@ -382,7 +363,6 @@ class DATA_PT_xv2_camera_actions(bpy.types.Panel):
 
 classes = [
     CameraEANProperties,
-    CameraFOVRollProperties,
     DATA_PT_xv2_camera_actions,
     XV2_OT_cam_create_actions,
     XV2_OT_cam_rename_actions,
@@ -392,7 +372,6 @@ classes = [
 
 __all__ = [
     "CameraEANProperties",
-    "CameraFOVRollProperties",
     "DATA_PT_xv2_camera_actions",
     "XV2_OT_cam_create_actions",
     "XV2_OT_cam_rename_actions",

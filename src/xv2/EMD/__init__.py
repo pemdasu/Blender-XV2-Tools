@@ -1,7 +1,5 @@
 from .EMD import (
-    ADDRESS_MODE_LABELS,
     EMD_SIGNATURE,
-    FILTERING_LABELS,
     VERTEX_BLENDWEIGHT,
     VERTEX_COLOR,
     VERTEX_COMPRESSED,
@@ -22,8 +20,6 @@ from .EMD import (
     parse_emd_bytes,
     read_texture_sampler_defs,
     read_vertices,
-    sampler_def_to_prop_dict,
-    set_sampler_custom_properties,
 )
 
 __all__ = [
@@ -43,12 +39,8 @@ __all__ = [
     "VERTEX_BLENDWEIGHT",
     "VERTEX_COMPRESSED",
     "EMD_SIGNATURE",
-    "ADDRESS_MODE_LABELS",
-    "FILTERING_LABELS",
     "get_vertex_size_from_flags",
     "read_texture_sampler_defs",
-    "sampler_def_to_prop_dict",
-    "set_sampler_custom_properties",
     "read_vertices",
     "parse_emd",
     "parse_emd_bytes",

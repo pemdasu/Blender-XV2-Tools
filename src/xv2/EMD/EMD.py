@@ -3,9 +3,7 @@ import struct
 from ...utils import half_to_float, read_cstring
 from ...utils.binary import f32, u16, u32
 from ..consts import (
-    ADDRESS_MODE_LABELS,
     EMD_SIGNATURE,
-    FILTERING_LABELS,
     VERTEX_BLENDWEIGHT,
     VERTEX_COLOR,
     VERTEX_COMPRESSED,
@@ -128,66 +126,6 @@ def read_texture_sampler_defs(data: bytes, offset: int, count: int) -> list[EMD_
         ptr += 12
 
     return sampler_defs
-
-
-def sampler_def_to_prop_dict(sampler: EMD_TextureSamplerDef) -> dict:
-    return {
-        "flag0": int(sampler.flag0),
-        "texture_index": int(sampler.texture_index),
-        "address_mode_u": int(sampler.address_mode_u),
-        "address_mode_v": int(sampler.address_mode_v),
-        "address_mode_u_label": ADDRESS_MODE_LABELS.get(
-            sampler.address_mode_u, f"Unknown_{sampler.address_mode_u}"
-        ),
-        "address_mode_v_label": ADDRESS_MODE_LABELS.get(
-            sampler.address_mode_v, f"Unknown_{sampler.address_mode_v}"
-        ),
-        "filtering_min": int(sampler.filtering_min),
-        "filtering_mag": int(sampler.filtering_mag),
-        "filtering_min_label": FILTERING_LABELS.get(
-            sampler.filtering_min, f"Unknown_{sampler.filtering_min}"
-        ),
-        "filtering_mag_label": FILTERING_LABELS.get(
-            sampler.filtering_mag, f"Unknown_{sampler.filtering_mag}"
-        ),
-        "scale_u": float(sampler.scale_u),
-        "scale_v": float(sampler.scale_v),
-    }
-
-
-def set_sampler_custom_properties(target, samplers: list[EMD_TextureSamplerDef]):
-    sampler_prefix = "emd_texture_sampler_def_"
-    for key in list(target.keys()):
-        if key.startswith(sampler_prefix):
-            target.pop(key, None)
-    target.pop("emd_texture_sampler_defs", None)
-
-    sampler_dict = {}
-    for sampler_index, sampler in enumerate(samplers):
-        prefix = f"emd_texture_sampler_def_{sampler_index}_"
-        target[prefix + "flag0"] = int(sampler.flag0)
-        target[prefix + "texture_index"] = int(sampler.texture_index)
-        target[prefix + "address_mode_u"] = int(sampler.address_mode_u)
-        target[prefix + "address_mode_v"] = int(sampler.address_mode_v)
-        target[prefix + "address_mode_u_label"] = ADDRESS_MODE_LABELS.get(
-            sampler.address_mode_u, f"Unknown_{sampler.address_mode_u}"
-        )
-        target[prefix + "address_mode_v_label"] = ADDRESS_MODE_LABELS.get(
-            sampler.address_mode_v, f"Unknown_{sampler.address_mode_v}"
-        )
-        target[prefix + "filtering_min"] = int(sampler.filtering_min)
-        target[prefix + "filtering_mag"] = int(sampler.filtering_mag)
-        target[prefix + "filtering_min_label"] = FILTERING_LABELS.get(
-            sampler.filtering_min, f"Unknown_{sampler.filtering_min}"
-        )
-        target[prefix + "filtering_mag_label"] = FILTERING_LABELS.get(
-            sampler.filtering_mag, f"Unknown_{sampler.filtering_mag}"
-        )
-        target[prefix + "scale_u"] = float(sampler.scale_u)
-        target[prefix + "scale_v"] = float(sampler.scale_v)
-        sampler_dict[str(sampler_index)] = sampler_def_to_prop_dict(sampler)
-
-    target["emd_texture_sampler_defs"] = sampler_dict
 
 
 def read_vertices(

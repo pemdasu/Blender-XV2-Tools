@@ -1,5 +1,4 @@
 import math
-import secrets
 import struct
 from collections.abc import Sequence
 from pathlib import Path
@@ -7,6 +6,7 @@ from pathlib import Path
 import bpy
 
 from ...utils.blender_compat import find_action_fcurve, iter_action_fcurves
+from ..ESK.ESK import new_skeleton_id
 from .EAN import ComponentType
 
 
@@ -64,7 +64,7 @@ def _pack_half(value: float) -> bytes:
 def _write_skeleton_single_node() -> bytes:
     bone_name = "Node"
     bone_count = 1
-    skeleton_id = secrets.randbits(64) or 1
+    skeleton_id = new_skeleton_id()
 
     header_size = 36
     index_table_rel = header_size
@@ -242,8 +242,8 @@ def _collect_importer_rig_animations(
         name = action.name
         if name.startswith("Node_") and not name.endswith("_data"):
             base = name[len("Node_") :]
-            idx_val = action.get("ean_index")
-            idx_int = idx_val if isinstance(idx_val, int) else None
+            idx_val = action.xv2_action.ean_index
+            idx_int = idx_val if idx_val >= 0 else None
             base_entries.append((idx_int, base))
     # Deduplicate by base name, preferring the first occurrence (which keeps index if present).
     seen = set()
@@ -332,9 +332,7 @@ def _collect_importer_rig_animations(
                 # Read the evaluated camera so drivers and constraints on roll and FOV get baked.
                 # FOV comes from the final lens rather than the raw xv2_fov property.
                 cam_data_eval = cam_eval.data
-                roll_val = getattr(
-                    cam_data_eval, "xv2_roll", getattr(cam_obj.data, "xv2_roll", 0.0)
-                )
+                roll_val = cam_data_eval.xv2_roll
                 lens = getattr(cam_data_eval, "lens", 0.0)
                 sensor = getattr(cam_data_eval, "sensor_height", 0.0) or getattr(
                     cam_obj.data, "sensor_height", 32.0
@@ -342,15 +340,11 @@ def _collect_importer_rig_animations(
                 if lens > 1e-6 and sensor > 1e-6:
                     fov_rad = 2.0 * math.atan(sensor / (2.0 * lens))
                 else:
-                    fov_rad = math.radians(getattr(cam_data_eval, "xv2_fov", 40.0))
+                    fov_rad = math.radians(cam_data_eval.xv2_fov)
                 scale_keyframes.append((frame, -math.radians(roll_val), fov_rad, 0.0, 0.0))
             else:
-                roll_val = _eval_scalar(
-                    data_action, "xv2_roll", frame, getattr(cam_obj.data, "xv2_roll", 0.0)
-                )
-                fov_val = _eval_scalar(
-                    data_action, "xv2_fov", frame, getattr(cam_obj.data, "xv2_fov", 40.0)
-                )
+                roll_val = _eval_scalar(data_action, "xv2_roll", frame, cam_obj.data.xv2_roll)
+                fov_val = _eval_scalar(data_action, "xv2_fov", frame, cam_obj.data.xv2_fov)
                 scale_keyframes.append(
                     (frame, -math.radians(roll_val), math.radians(fov_val), 0.0, 0.0)
                 )
@@ -435,9 +429,7 @@ def _find_legacy_target(
 
 def _collect_legacy_animations() -> CollectedAnimations | None:
     cam_obj = (
-        bpy.context.object
-        if bpy.context.object and bpy.context.object.type == "CAMERA"
-        else None
+        bpy.context.object if bpy.context.object and bpy.context.object.type == "CAMERA" else None
     )
     if cam_obj is None:
         cam_obj = next(

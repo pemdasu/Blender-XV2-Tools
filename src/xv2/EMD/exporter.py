@@ -5,9 +5,10 @@ from pathlib import Path
 import bpy
 import mathutils
 
+from ...ui import collection_to_sampler_defs
 from ...utils import float_to_half, remove_unused_vertex_groups
 from ...utils.blender_compat import calc_split_normals
-from ..consts import MAX_BONES_PER_TRIANGLE_GROUP
+from ..consts import EMD_DEFAULT_VERSION, MAX_BONES_PER_TRIANGLE_GROUP
 from .EMD import (
     EMD_SIGNATURE,
     VERTEX_BLENDWEIGHT,
@@ -97,14 +98,11 @@ def _collect_vertex_data_for_material(
     vertex_lookup: dict[tuple, int] = {}
     shrunk_positions: dict[int, tuple] = {}
 
-    bind_names = list(obj.get("xv2_bind_bones", [])) if obj else []
-    bind_data = list(obj.get("xv2_bind_data", [])) if obj else []
-    shrink: dict[str, tuple[mathutils.Vector, float]] = {}
-    if bind_names and len(bind_data) == 4 * len(bind_names):
-        for i, name in enumerate(bind_names):
-            px, py, pz, bind = bind_data[4 * i : 4 * i + 4]
-            if bind > 0.0:
-                shrink[name] = (mathutils.Vector((px, py, pz)), bind)
+    shrink: dict[str, tuple[mathutils.Vector, float]] = {
+        item.name: (mathutils.Vector(item.pivot), item.scale)
+        for item in (obj.xv2_mesh.bind_bones if obj else [])
+        if item.scale > 0.0
+    }
 
     def shrink_vert(vert: bpy.types.MeshVertex) -> tuple:
         if not shrink:
@@ -248,24 +246,6 @@ def _collect_vertex_data_for_material(
     return vertices, triangle_groups
 
 
-def _samplers_from_container(container) -> list[EMD_TextureSamplerDef]:
-    samplers: list[EMD_TextureSamplerDef] = []
-    if not hasattr(container, "emd_texture_samplers"):
-        return samplers
-    for item in container.emd_texture_samplers:
-        sampler = EMD_TextureSamplerDef()
-        sampler.flag0 = int(item.flag0)
-        sampler.texture_index = int(item.texture_index)
-        sampler.address_mode_u = int(item.address_mode_u)
-        sampler.address_mode_v = int(item.address_mode_v)
-        sampler.filtering_min = int(item.filtering_min)
-        sampler.filtering_mag = int(item.filtering_mag)
-        sampler.scale_u = float(item.scale_u)
-        sampler.scale_v = float(item.scale_v)
-        samplers.append(sampler)
-    return samplers
-
-
 def _default_texture_samplers() -> list[EMD_TextureSamplerDef]:
     samplers: list[EMD_TextureSamplerDef] = []
     for idx in range(2):
@@ -325,11 +305,7 @@ def _build_submeshes_from_object(
             else None
         )
 
-        flags = 0
-        if mat and "emd_vertex_flags" in mat:
-            flags = int(mat["emd_vertex_flags"])
-        elif obj and "emd_vertex_flags" in obj:
-            flags = int(obj["emd_vertex_flags"])
+        flags = mat.xv2_material.vertex_flags if mat else 0
         if flags == 0:
             flags = VERTEX_POSITION
             if vertices and any(v.normal != (0.0, 0.0, 0.0) for v in vertices):
@@ -364,15 +340,9 @@ def _build_submeshes_from_object(
             sub.aabb_min = (min_x, min_y, min_z, size_y)
             sub.aabb_max = (max_x, max_y, max_z, size_z)
 
-        if mat and hasattr(mat, "emd_texture_samplers") and mat.emd_texture_samplers:
-            sub.texture_sampler_defs = _samplers_from_container(mat)
-        elif hasattr(obj, "emd_texture_samplers") and obj.emd_texture_samplers:
-            sub.texture_sampler_defs = _samplers_from_container(obj)
-        else:
-            sub.texture_sampler_defs = []
-
-        if not sub.texture_sampler_defs:
-            sub.texture_sampler_defs = _default_texture_samplers()
+        sub.texture_sampler_defs = (
+            collection_to_sampler_defs(mat) if mat else []
+        ) or _default_texture_samplers()
 
         submeshes.append(sub)
 
@@ -384,7 +354,7 @@ def _build_emd_from_object(
     arm_obj: bpy.types.Object,
 ) -> EMD_File:
     emd = EMD_File()
-    emd.version = int(obj.get("emd_file_version", 0x201))
+    emd.version = obj.xv2_mesh.emd_version
 
     model = EMD_Model()
     model.name = obj.name
@@ -700,7 +670,7 @@ def _build_emd_bytes(emd: EMD_File) -> bytes:
         "<I",
         data,
         8,
-        emd.version if getattr(emd, "version", None) else 0x201,
+        emd.version if getattr(emd, "version", None) else EMD_DEFAULT_VERSION,
     )
     struct.pack_into("<H", data, 18, model_count)
     struct.pack_into("<I", data, 20, model_table_offset)

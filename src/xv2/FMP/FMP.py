@@ -331,20 +331,6 @@ def serialize_instance_data(instance_data: FMPInstanceData | None) -> dict | Non
     }
 
 
-def serialize_visual_lods(entity: FMPEntity) -> list[dict]:
-    if entity.visual is None:
-        return []
-    return [
-        {
-            "index": int(lod_index),
-            "distance": float(lod.distance),
-            "nsk_file": str(lod.nsk_file),
-            "emm_file": str(lod.emm_file),
-        }
-        for lod_index, lod in enumerate(entity.visual.lods)
-    ]
-
-
 def normalize_cache_path(path_value: str) -> str:
     if not path_value:
         return ""
@@ -1135,7 +1121,6 @@ __all__ = [
     "sanitize_name",
     "serialize_instance_bvh",
     "serialize_instance_data",
-    "serialize_visual_lods",
     "to_blender_axis",
     "to_json_string",
     "to_xv2_axis",

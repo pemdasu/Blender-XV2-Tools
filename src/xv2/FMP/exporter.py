@@ -144,7 +144,7 @@ def _parse_json(value: str, default):
 def _is_map_object(obj: bpy.types.Object) -> bool:
     if obj.type != "EMPTY":
         return False
-    if "fmp_object_index" in obj or FMP_OBJECT_NAME_RE.match(obj.name) is not None:
+    if obj.xv2_map.role == "OBJECT" or FMP_OBJECT_NAME_RE.match(obj.name) is not None:
         return True
     return any(
         child.type == "ARMATURE" or _is_entity(child) or _is_collider(child)
@@ -153,21 +153,21 @@ def _is_map_object(obj: bpy.types.Object) -> bool:
 
 
 def _is_entity(obj: bpy.types.Object) -> bool:
-    return obj.type == "EMPTY" and ("fmp_entity_index" in obj or "_entity" in obj.name)
+    return obj.type == "EMPTY" and (obj.xv2_map.role == "ENTITY" or "_entity" in obj.name)
 
 
 def _get_map_root() -> bpy.types.Object | None:
     active_obj = bpy.context.active_object
-    if active_obj and active_obj.get("fmp_source_path"):
+    if active_obj and active_obj.xv2_map.role == "MAP":
         return active_obj
     parent = active_obj.parent if active_obj else None
-    if parent and parent.get("fmp_source_path"):
+    if parent and parent.xv2_map.role == "MAP":
         return parent
     return None
 
 
 def _is_collider(obj: bpy.types.Object) -> bool:
-    return obj.type == "EMPTY" and "fmp_collider_index" in obj
+    return obj.type == "EMPTY" and obj.xv2_map.role == "COLLIDER"
 
 
 def _object_name(obj: bpy.types.Object) -> str:
@@ -177,15 +177,12 @@ def _object_name(obj: bpy.types.Object) -> str:
     stripped_name = _strip_blender_duplicate_suffix(obj.name).strip()
     if stripped_name:
         return stripped_name
-    object_name = obj.get("fmp_object_name")
-    if object_name is not None:
-        return _as_str(object_name, obj.name)
-    return obj.name
+    return obj.xv2_map.object_name or obj.name
 
 
 def _instance_index(obj: bpy.types.Object, default_index: int) -> int:
-    if "fmp_instance_index" in obj:
-        return _as_int(obj.get("fmp_instance_index"), default_index)
+    if obj.xv2_map.instance_index >= 0:
+        return obj.xv2_map.instance_index
     match = FMP_OBJECT_NAME_RE.match(obj.name)
     if match is None:
         return default_index
@@ -193,39 +190,31 @@ def _instance_index(obj: bpy.types.Object, default_index: int) -> int:
     return int(inst_token) if inst_token else default_index
 
 
-def _get_entity_lods(entity_obj: bpy.types.Object) -> tuple[int, list[FMPExportLOD]]:
-    lod_json = _parse_json(_as_str(entity_obj.get("fmp_lods_json", "")), default=[])
-    lods: list[FMPExportLOD] = []
-    if isinstance(lod_json, list):
-        for lod_index, lod_item in enumerate(lod_json):
-            if not isinstance(lod_item, dict):
-                continue
-            lods.append(
-                FMPExportLOD(
-                    index=_as_int(lod_item.get("index"), lod_index),
-                    distance=_as_float(lod_item.get("distance"), 0.0),
-                    nsk_file=_as_str(lod_item.get("nsk_file"), ""),
-                    emm_file=_as_str(lod_item.get("emm_file"), ""),
-                )
+def _get_entity_lods(entity_obj: bpy.types.Object) -> list[FMPExportLOD]:
+    props = entity_obj.xv2_map
+    lods = [
+        FMPExportLOD(
+            index=item.index,
+            distance=item.distance,
+            nsk_file=item.nsk_file,
+            emm_file=item.emm_file,
+        )
+        for item in props.lods
+    ]
+    if not lods and (props.nsk_file or props.emm_file):
+        lods.append(
+            FMPExportLOD(
+                index=0,
+                distance=props.lod_distance,
+                nsk_file=props.nsk_file,
+                emm_file=props.emm_file,
             )
-    if not lods:
-        fallback_nsk = _as_str(entity_obj.get("fmp_nsk_file"), "")
-        fallback_emm = _as_str(entity_obj.get("fmp_emm_file"), "")
-        fallback_dist = _as_float(entity_obj.get("fmp_lod_distance"), 10000.0)
-        if fallback_nsk or fallback_emm:
-            lods.append(
-                FMPExportLOD(
-                    index=0,
-                    distance=fallback_dist,
-                    nsk_file=fallback_nsk,
-                    emm_file=fallback_emm,
-                )
-            )
+        )
 
     if not lods:
         arm_child = next((child for child in entity_obj.children if child.type == "ARMATURE"), None)
         if arm_child is not None:
-            nsk_name = _as_str(arm_child.get("nsk_source_name"), arm_child.name)
+            nsk_name = arm_child.xv2_armature.nsk_name or arm_child.name
             fallback_nsk = (
                 f"{nsk_name}.nsk"
                 if nsk_name and not nsk_name.lower().endswith(".nsk")
@@ -243,15 +232,12 @@ def _get_entity_lods(entity_obj: bpy.types.Object) -> tuple[int, list[FMPExportL
                 )
             )
 
-    lod_index = _as_int(entity_obj.get("fmp_lod_index"), 0)
-    return lod_index, lods
+    return lods
 
 
 def _entity_name(entity_obj: bpy.types.Object, fallback: str) -> str:
-    if "fmp_visual_name" in entity_obj:
-        return _as_str(entity_obj.get("fmp_visual_name"), fallback)
-    if "fmp_parent_entity" in entity_obj:
-        return _as_str(entity_obj.get("fmp_parent_entity"), fallback)
+    if entity_obj.xv2_map.has_visual:
+        return entity_obj.xv2_map.visual_name
     match = FMP_ENTITY_NAME_RE.match(entity_obj.name)
     if match is not None:
         return _as_str(match.group("entity"), fallback)
@@ -259,31 +245,30 @@ def _entity_name(entity_obj: bpy.types.Object, fallback: str) -> str:
 
 
 def _build_entity_from_empty(entity_obj: bpy.types.Object, fallback_index: int) -> FMPExportEntity:
-    lod_index, lods = _get_entity_lods(entity_obj)
+    lods = _get_entity_lods(entity_obj)
     fallback_name = f"entity_{fallback_index:03d}"
     entity_name = _entity_name(entity_obj, fallback_name)
+    props = entity_obj.xv2_map
     return FMPExportEntity(
-        index=_as_int(entity_obj.get("fmp_entity_index"), fallback_index)
-        if "fmp_entity_index" in entity_obj
-        else None,
-        i_04=_as_int(entity_obj.get("fmp_entity_i04"), 0),
+        index=props.entity_index if props.entity_index >= 0 else None,
+        i_04=props.entity_i04,
         name=entity_name,
-        visual_i04=_as_int(entity_obj.get("fmp_visual_i04"), 0),
-        visual_i24=_as_int(entity_obj.get("fmp_visual_i24"), -1),
-        visual_i28=_as_int(entity_obj.get("fmp_visual_i28"), -1),
-        visual_i36=_as_int(entity_obj.get("fmp_visual_i36"), -1),
-        visual_f40=_as_float(entity_obj.get("fmp_visual_f40"), 60.0),
-        visual_f44=_as_float(entity_obj.get("fmp_visual_f44"), 60.0),
-        emb_file=_as_str(entity_obj.get("fmp_emb_file"), ""),
-        ema_file=_as_str(entity_obj.get("fmp_ema_file"), ""),
-        lod_index=lod_index,
+        visual_i04=props.visual_i04,
+        visual_i24=props.visual_i24,
+        visual_i28=props.visual_i28,
+        visual_i36=props.visual_i36,
+        visual_f40=props.visual_f40,
+        visual_f44=props.visual_f44,
+        emb_file=props.emb_file,
+        ema_file=props.ema_file,
+        lod_index=props.lod_index,
         lods=lods,
         transform_matrix=to_xv2_axis(entity_obj.matrix_local.copy()),
     )
 
 
 def _build_entity_from_armature(arm_obj: bpy.types.Object, fallback_index: int) -> FMPExportEntity:
-    nsk_name = _as_str(arm_obj.get("nsk_source_name"), arm_obj.name)
+    nsk_name = arm_obj.xv2_armature.nsk_name or arm_obj.name
     nsk_file = f"{nsk_name}.nsk" if nsk_name and not nsk_name.lower().endswith(".nsk") else nsk_name
     emm_file = f"{nsk_file[:-4]}.emm" if nsk_file.lower().endswith(".nsk") else ""
     lods = [FMPExportLOD(index=0, distance=10000.0, nsk_file=nsk_file, emm_file=emm_file)]
@@ -329,25 +314,15 @@ def _iter_descendants(root_obj: bpy.types.Object) -> Iterator[bpy.types.Object]:
 
 
 def _resolve_entity_nsk_path(entity_obj: bpy.types.Object) -> str:
-    direct_nsk = _as_str(entity_obj.get("fmp_nsk_file"), "").strip()
+    props = entity_obj.xv2_map
+    direct_nsk = props.nsk_file.strip()
     if direct_nsk:
         return direct_nsk
 
-    lod_index = _as_int(entity_obj.get("fmp_lod_index"), 0)
-    lod_json = _parse_json(_as_str(entity_obj.get("fmp_lods_json", "")), default=[])
-    if isinstance(lod_json, list):
-        fallback_item = None
-        for lod_item in lod_json:
-            if not isinstance(lod_item, dict):
-                continue
-            if _as_int(lod_item.get("index"), -1) == lod_index:
-                return _as_str(lod_item.get("nsk_file"), "").strip()
-            if fallback_item is None and _as_str(lod_item.get("nsk_file"), "").strip():
-                fallback_item = lod_item
-        if fallback_item is not None:
-            return _as_str(fallback_item.get("nsk_file"), "").strip()
-
-    return ""
+    for item in props.lods:
+        if item.index == props.lod_index:
+            return item.nsk_file.strip()
+    return next((item.nsk_file.strip() for item in props.lods if item.nsk_file.strip()), "")
 
 
 def _find_entity_armature(entity_obj: bpy.types.Object) -> bpy.types.Object | None:
@@ -443,81 +418,57 @@ def _export_linked_nsk_files(
     return export_success, export_failed
 
 
-def _subpart_from_props(
-    collider_empty: bpy.types.Object,
-    prefix: str,
-) -> FMPObjectSubPart | None:
-    if (
-        f"{prefix}_i_00" not in collider_empty
-        and f"{prefix}_mass" not in collider_empty
-        and f"{prefix}_width_x" not in collider_empty
-    ):
+def _subpart_from_props(subpart) -> FMPObjectSubPart | None:
+    if not subpart.enabled:
         return None
-
     return FMPObjectSubPart(
-        i_00=_as_int(collider_empty.get(f"{prefix}_i_00"), 0) & 0xFFFF,
-        i_02=_as_int(collider_empty.get(f"{prefix}_i_02"), 0) & 0xFFFF,
-        i_04=_as_int(collider_empty.get(f"{prefix}_i_04"), 0) & 0xFFFF,
-        i_06=_as_int(collider_empty.get(f"{prefix}_i_06"), 0) & 0xFFFF,
-        i_08=_as_int(collider_empty.get(f"{prefix}_i_08"), 0),
-        mass=_as_float(collider_empty.get(f"{prefix}_mass"), 0.0),
-        f_16=_as_float(collider_empty.get(f"{prefix}_f_16"), 0.0),
-        f_20=_as_float(collider_empty.get(f"{prefix}_f_20"), 0.0),
-        f_24=_as_float(collider_empty.get(f"{prefix}_f_24"), 0.0),
-        f_28=_as_float(collider_empty.get(f"{prefix}_f_28"), 0.0),
-        f_32=_as_float(collider_empty.get(f"{prefix}_f_32"), 0.0),
-        f_36=_as_float(collider_empty.get(f"{prefix}_f_36"), 0.0),
-        f_40=_as_float(collider_empty.get(f"{prefix}_f_40"), 0.0),
-        f_44=_as_float(collider_empty.get(f"{prefix}_f_44"), 0.0),
-        f_48=_as_float(collider_empty.get(f"{prefix}_f_48"), 0.0),
-        f_52=_as_float(collider_empty.get(f"{prefix}_f_52"), 0.0),
-        width=(
-            _as_float(collider_empty.get(f"{prefix}_width_x"), 0.0),
-            _as_float(collider_empty.get(f"{prefix}_width_y"), 0.0),
-            _as_float(collider_empty.get(f"{prefix}_width_z"), 0.0),
-        ),
-        quaternion=(
-            _as_float(collider_empty.get(f"{prefix}_quat_x"), 0.0),
-            _as_float(collider_empty.get(f"{prefix}_quat_y"), 0.0),
-            _as_float(collider_empty.get(f"{prefix}_quat_z"), 0.0),
-            _as_float(collider_empty.get(f"{prefix}_quat_w"), 1.0),
-        ),
+        i_00=subpart.i_00,
+        i_02=subpart.i_02,
+        i_04=subpart.i_04,
+        i_06=subpart.i_06,
+        i_08=subpart.i_08,
+        mass=subpart.mass,
+        f_16=subpart.f_16,
+        f_20=subpart.f_20,
+        f_24=subpart.f_24,
+        f_28=subpart.f_28,
+        f_32=subpart.f_32,
+        f_36=subpart.f_36,
+        f_40=subpart.f_40,
+        f_44=subpart.f_44,
+        f_48=subpart.f_48,
+        f_52=subpart.f_52,
+        width=tuple(subpart.width),
+        quaternion=tuple(subpart.quaternion),
     )
 
 
 def _collect_colliders(obj_empty: bpy.types.Object) -> list[FMPColliderInstance]:
     collider_empties = [child for child in obj_empty.children if _is_collider(child)]
     collider_empties.sort(
-        key=lambda obj: (_as_int(obj.get("fmp_collider_index"), 10_000_000), obj.name)
+        key=lambda obj: (
+            obj.xv2_map.collider_index if obj.xv2_map.collider_index >= 0 else 10_000_000,
+            obj.name,
+        )
     )
 
     colliders: list[FMPColliderInstance] = []
     for collider_empty in collider_empties:
+        props = collider_empty.xv2_map
         collider = FMPColliderInstance(
-            i_20=_as_int(collider_empty.get("fmp_collider_i20"), 0) & 0xFFFF,
-            i_22=_as_int(collider_empty.get("fmp_collider_i22"), 0xFFFF) & 0xFFFF,
-            f_24=_as_float(collider_empty.get("fmp_collider_f24"), 0.0),
-            f_28=_as_float(collider_empty.get("fmp_collider_f28"), 0.0),
+            i_20=props.collider_i20,
+            i_22=props.collider_i22,
+            f_24=props.collider_f24,
+            f_28=props.collider_f28,
             matrix=FMPTransform(matrix=to_xv2_axis(collider_empty.matrix_local.copy())),
-            action_offset=_as_int(collider_empty.get("fmp_collider_action_offset"), 0),
+            action_offset=props.action_offset,
         )
-
-        params_json = _parse_json(
-            _as_str(collider_empty.get("fmp_collider_havok_params_json"), ""),
-            default=[],
-        )
-        if isinstance(params_json, list):
-            collider.havok_group_parameters = [
-                FMPHavokGroupParameters(
-                    param1=_as_int(item.get("param1"), 0),
-                    param2=_as_int(item.get("param2"), 0),
-                )
-                for item in params_json
-                if isinstance(item, dict)
-            ]
-
-        collider.subpart1 = _subpart_from_props(collider_empty, "fmp_collider_subpart1")
-        collider.subpart2 = _subpart_from_props(collider_empty, "fmp_collider_subpart2")
+        collider.havok_group_parameters = [
+            FMPHavokGroupParameters(param1=item.param1, param2=item.param2)
+            for item in props.havok_params
+        ]
+        collider.subpart1 = _subpart_from_props(props.subpart1)
+        collider.subpart2 = _subpart_from_props(props.subpart2)
         colliders.append(collider)
 
     return colliders
@@ -541,14 +492,14 @@ def _collect_collision_meshes(
     collision_meshes: dict[int, CollisionMeshData] = {}
     collider_empties = [child for child in obj_empty.children if _is_collider(child)]
     for collider_empty in collider_empties:
-        collider_index = _as_int(collider_empty.get("fmp_collider_index"), -1)
+        collider_index = collider_empty.xv2_map.collider_index
         if collider_index < 0:
             continue
 
         preferred_meshes = [
             child
             for child in collider_empty.children
-            if child.type == "MESH" and bool(child.get("fmp_collision_mesh"))
+            if child.type == "MESH" and child.xv2_map.role == "COLLISION_MESH"
         ]
         mesh_obj = preferred_meshes[0] if preferred_meshes else None
         if mesh_obj is None:
@@ -559,14 +510,10 @@ def _collect_collision_meshes(
         if mesh_obj is None:
             continue
 
-        collision_type: int | None = None
         if mesh_obj.data is None:
             continue
-
-        if "fmp_collision_type" in mesh_obj:
-            raw_collision_type = mesh_obj.get("fmp_collision_type")
-            if raw_collision_type is not None:
-                collision_type = _as_int(raw_collision_type, 0)
+        stored_type = mesh_obj.xv2_map.collision_type
+        collision_type = stored_type if stored_type >= 0 else None
 
         mesh_data = mesh_obj.data
         mesh_local = mesh_obj.matrix_local
@@ -612,8 +559,8 @@ def _group_objects(map_root: bpy.types.Object) -> list[list[bpy.types.Object]]:
         if not _is_map_object(child):
             continue
         object_name = _object_name(child)
-        if "fmp_object_index" in child:
-            group_key = f"idx:{_as_int(child.get('fmp_object_index'))}:name:{object_name}"
+        if child.xv2_map.object_index >= 0:
+            group_key = f"idx:{child.xv2_map.object_index}:name:{object_name}"
         else:
             group_key = f"name:{object_name}"
         grouped[group_key].append(child)
@@ -628,17 +575,13 @@ def collect_map_export_plan(
     warn: Callable[[str], None] | None = None,
     include_collision_meshes: bool = False,
 ) -> FMPExportPlan:
+    root_props = map_root.xv2_map
     plan = FMPExportPlan(
-        source_path=_as_str(map_root.get("fmp_source_path"), ""),
-        version=_as_int(map_root.get("fmp_version"), 0),
-        i_08=_as_int(map_root.get("fmp_i08"), 18),
-        i_12=_as_int(map_root.get("fmp_i12"), 0),
-        i_96=(
-            _as_int(map_root.get("fmp_i96_0"), 0),
-            _as_int(map_root.get("fmp_i96_1"), 0),
-            _as_int(map_root.get("fmp_i96_2"), 0),
-            _as_int(map_root.get("fmp_i96_3"), 0),
-        ),
+        source_path=root_props.source_path,
+        version=root_props.version,
+        i_08=root_props.i_08,
+        i_12=root_props.i_12,
+        i_96=tuple(root_props.i_96),
     )
 
     grouped_objects: list[
@@ -651,16 +594,9 @@ def collect_map_export_plan(
         )
         base_obj = object_group_sorted[0]
         object_name = _object_name(base_obj)
-        object_index = (
-            _as_int(base_obj.get("fmp_object_index"), -1)
-            if "fmp_object_index" in base_obj
-            else None
-        )
-        source_name_matches = (
-            _as_str(base_obj.get("fmp_object_name"), "") == object_name
-            if "fmp_object_name" in base_obj
-            else False
-        )
+        base_props = base_obj.xv2_map
+        object_index = base_props.object_index if base_props.object_index >= 0 else None
+        source_name_matches = base_props.role == "OBJECT" and base_props.object_name == object_name
         grouped_objects.append(
             (
                 object_group_sorted,
@@ -693,22 +629,22 @@ def collect_map_export_plan(
             if export_index in used_object_indices:
                 if warn:
                     warn(
-                        f"Object '{object_name}' reuses fmp_object_index {export_index}; "
-                        "treating it as a new MAP object."
+                        f"Object '{object_name}' reuses object index {export_index}. "
+                        "The export adds it as a new MAP object."
                     )
                 export_index = None
             else:
                 used_object_indices.add(export_index)
 
-        instance_json = _as_str(base_obj.get("fmp_instance_data_json"), "")
+        base_props = base_obj.xv2_map
         export_object = FMPExportObject(
             index=export_index,
             name=object_name,
-            i_04=_as_int(base_obj.get("fmp_i_04"), _as_int(base_obj.get("fmp_object_index"), 0)),
-            initial_entity_index=_as_int(base_obj.get("fmp_initial_entity_index"), 0),
-            flags=_as_int(base_obj.get("fmp_flags"), 0),
-            f_32=_as_float(base_obj.get("fmp_f_32"), 0.0),
-            instance_data_json=instance_json,
+            i_04=base_props.object_i04,
+            initial_entity_index=base_props.initial_entity_index,
+            flags=base_props.flags,
+            f_32=base_props.f_32,
+            instance_data_json=base_props.instance_data_json,
         )
 
         for fallback_idx, object_instance in enumerate(object_group_sorted):
@@ -1050,7 +986,7 @@ def _object_from_plan(plan_object: FMPExportObject, fallback: FMPObject | None =
 
     ordered_entities = sorted(
         plan_object.entities,
-        key=lambda entity: (entity.index if entity.index is not None else 10_000_000),
+        key=lambda entity: entity.index if entity.index is not None else 10_000_000,
     )
     for fallback_idx, entity in enumerate(ordered_entities):
         target_index = entity.index
@@ -2878,8 +2814,8 @@ def export_map(
 
         if warn and not found_collision_meshes:
             warn(
-                "Collision mesh export is enabled, but no collision mesh objects were found. "
-                "Make sure edited meshes still have custom property 'fmp_collision_mesh'."
+                "Collision mesh export is on, but the map has no collision mesh objects. "
+                "Set the Map Role of each collision mesh to Collision Mesh."
             )
 
     out_bytes: bytes

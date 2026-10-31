@@ -1,4 +1,3 @@
-import secrets
 import struct
 from collections import defaultdict
 from pathlib import Path
@@ -8,12 +7,7 @@ import mathutils
 
 from ...utils import read_cstring
 from ...utils.blender_compat import iter_action_fcurves
-from ..ESK.ESK import (
-    ESK_Bone,
-    ESK_File,
-    get_source_root_matrix,
-    get_source_root_name,
-)
+from ..ESK.ESK import ESK_Bone, ESK_File, new_skeleton_id, rest_scale_matrix
 from .EAN import ComponentType
 
 
@@ -21,13 +15,6 @@ def _align16(buf: bytearray) -> None:
     pad = (-len(buf)) % 16
     if pad:
         buf.extend(b"\x00" * pad)
-
-
-def _to_int(value, default: int) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def _bone_child_sibling_indices(bones: list[ESK_Bone]) -> None:
@@ -74,7 +61,7 @@ def _build_skeleton_bytes(bones: list[ESK_Bone]) -> bytes:
     data.extend(struct.pack("<I", 0))
     data.extend(struct.pack("<I", 0))
     data.extend(struct.pack("<I", skeleton_len))
-    data.extend(struct.pack("<Q", secrets.randbits(64) or 1))
+    data.extend(struct.pack("<Q", new_skeleton_id()))
 
     for bone in bones:
         data.extend(
@@ -105,9 +92,10 @@ def _build_skeleton_from_armature(
     rest_locals: dict[str, mathutils.Matrix] = {}
     arm_bones = list(arm_obj.data.bones)
 
-    root_name = get_source_root_name(arm_obj) or arm_obj.name
-    root_matrix = get_source_root_matrix(arm_obj) or mathutils.Matrix.Identity(4)
-    root_bone = ESK_Bone(root_name, 0, root_matrix.copy(), -1, -1, -1)
+    props = arm_obj.xv2_armature
+    root_name = props.root_name.strip() or arm_obj.name
+    root_matrix = mathutils.Matrix([props.root_matrix[row * 4 : row * 4 + 4] for row in range(4)])
+    root_bone = ESK_Bone(root_name, 0, root_matrix, -1, -1, -1)
     bones.append(root_bone)
 
     bone_indices = {bone.name: idx + 1 for idx, bone in enumerate(arm_bones)}
@@ -147,9 +135,8 @@ def _collect_actions(bone_names: set[str]) -> list[bpy.types.Action]:
     return actions
 
 
-def _load_source_ean_template(path_value: object) -> dict[str, object] | None:
+def _load_source_ean_template(source_path: str) -> dict[str, object] | None:
     try:
-        source_path = str(path_value or "").strip()
         if not source_path:
             return None
         source_file = Path(source_path)
@@ -272,30 +259,17 @@ def _parse_action_index(action_name: str) -> int | None:
         return None
 
 
-def _read_ean_index(value) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return int(value)
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return None
-    return None
-
-
-def _action_anim_index(action: bpy.types.Action, fallback_idx: int) -> int:
-    idx = _read_ean_index(action.get("ean_index"))
-    if idx is not None:
+def action_anim_index(action: bpy.types.Action, fallback_idx: int) -> int:
+    idx = action.xv2_action.ean_index
+    if idx >= 0:
         return idx
     anim_idx, _ = _parse_anim_meta(action.name, fallback_idx)
     return anim_idx
 
 
 def _action_sort_key(action: bpy.types.Action) -> tuple:
-    idx = _read_ean_index(action.get("ean_index"))
-    if idx is not None:
+    idx = action.xv2_action.ean_index
+    if idx >= 0:
         return (0, idx, action.name)
     name_idx = _parse_action_index(action.name)
     if name_idx is not None:
@@ -468,6 +442,16 @@ def _build_animation_bytes(
     samples: dict[
         str, dict[int, tuple[mathutils.Vector, mathutils.Quaternion, mathutils.Vector]]
     ] = defaultdict(dict)
+    # Game local = parent rest scale^-1 @ Blender local @ own rest scale.
+    rest_scale_fix: dict[str, tuple[mathutils.Matrix, mathutils.Matrix]] = {}
+    for bone in arm_obj.data.bones:
+        parent_scale = rest_scale_matrix(bone.parent)
+        own_scale = rest_scale_matrix(bone)
+        if parent_scale is not None or own_scale is not None:
+            rest_scale_fix[bone.name] = (
+                parent_scale.inverted_safe() if parent_scale else mathutils.Matrix.Identity(4),
+                own_scale or mathutils.Matrix.Identity(4),
+            )
     for frame in sorted(frames_to_bones.keys()):
         scene.frame_set(frame)
         if hasattr(bpy.context.view_layer, "update"):
@@ -490,6 +474,9 @@ def _build_animation_bytes(
                 )
                 rest_local = rest_locals.get(bone_name, mathutils.Matrix.Identity(4))
                 baked_local = rest_local @ delta
+            fix = rest_scale_fix.get(bone_name)
+            if fix is not None:
+                baked_local = fix[0] @ baked_local @ fix[1]
             loc, rot, scl = baked_local.decompose()
             samples[bone_name][frame] = (loc, rot, scl)
 
@@ -649,10 +636,12 @@ def export_ean(
 
     try:
         esk, skeleton_bytes, rest_locals = _build_skeleton_from_armature(arm_obj)
-        header_version = _to_int(arm_obj.get("ean_i08", 37505), 37505)
-        header_i17 = _to_int(arm_obj.get("ean_i17", 4), 4)
+        props = arm_obj.xv2_armature
+        header_version = props.ean_version & 0xFFFFFFFF
+        header_i17 = props.ean_i17
         preferred_float_size = 1
-        source_template = _load_source_ean_template(arm_obj.get("ean_source"))
+        template_path = props.ean_template_path.strip()
+        source_template = _load_source_ean_template(template_path)
         if source_template:
             template_skeleton = source_template.get("skeleton_bytes")
             source_esk = source_template.get("esk")
@@ -696,7 +685,7 @@ def export_ean(
         animations_by_index: dict[int, tuple[bytes, str]] = {}
         max_index = -1
         for fallback_idx, act in enumerate(sorted(actions, key=_action_sort_key)):
-            anim_index = _action_anim_index(act, fallback_idx)
+            anim_index = action_anim_index(act, fallback_idx)
             _, anim_label = _parse_anim_meta(act.name, fallback_idx)
 
             arm_obj.animation_data.action = act

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import math
 import struct
 from pathlib import Path
@@ -9,7 +8,7 @@ import bpy
 import mathutils
 
 from ...utils import remove_unused_vertex_groups
-from ..consts import BLENDER_DUPLICATE_SUFFIX_RE
+from ..consts import BLENDER_DUPLICATE_SUFFIX_RE, EMD_DEFAULT_VERSION
 from ..EAN.exporter_char import _build_skeleton_from_armature
 from ..EMD import EMD_File, EMD_Mesh, EMD_Model
 from ..EMD.exporter import _build_emd_bytes, _build_submeshes_from_object
@@ -55,6 +54,16 @@ def _empty_kind(name: str) -> str | None:
 
 def _matrix_in_armature_space(obj: bpy.types.Object, arm_obj: bpy.types.Object) -> mathutils.Matrix:
     return arm_obj.matrix_world.inverted_safe() @ obj.matrix_world
+
+
+def _matrix_in_model_space(obj: bpy.types.Object, arm_obj: bpy.types.Object) -> mathutils.Matrix:
+    # The *_model empty becomes the part bone, so the vertices keep every transform below it.
+    parent = obj.parent
+    while parent is not None and parent is not arm_obj:
+        if parent.type == "EMPTY" and _empty_kind(parent.name) == "model":
+            return parent.matrix_world.inverted_safe() @ obj.matrix_world
+        parent = parent.parent
+    return obj.matrix_local.copy()
 
 
 def _empty_matrix_in_nsk_space(
@@ -294,7 +303,9 @@ def _collect_direct_mesh_targets(arm_obj: bpy.types.Object) -> dict[str, mathuti
     return targets
 
 
-def _apply_model_empty_transforms_to_skeleton(esk, arm_obj: bpy.types.Object) -> None:
+def _apply_model_empty_transforms_to_skeleton(
+    esk, arm_obj: bpy.types.Object, use_empty_scale: bool = False
+) -> None:
     target_world_by_name = _collect_model_empty_targets(arm_obj)
     if not target_world_by_name:
         # Fallback: when no structure empties exist, allow direct mesh transforms
@@ -350,8 +361,10 @@ def _apply_model_empty_transforms_to_skeleton(esk, arm_obj: bpy.types.Object) ->
         local_scale = bone.matrix.decompose()[2]
         target_world = target_world_by_index[bone_index]
         target_local = parent_world.inverted_safe() @ target_world
-        loc, rot, _scale = target_local.decompose()
-        bone.matrix = mathutils.Matrix.LocRotScale(loc, rot, local_scale)
+        loc, rot, scale = target_local.decompose()
+        bone.matrix = mathutils.Matrix.LocRotScale(
+            loc, rot, scale if use_empty_scale else local_scale
+        )
         world_cache.clear()
 
 
@@ -375,7 +388,8 @@ def _build_mesh_from_objects(
         if mesh_obj.type != "MESH":
             continue
         remove_unused_vertex_groups(mesh_obj)
-        has_local_transform = not mesh_obj.matrix_local.is_identity
+        local_matrix = _matrix_in_model_space(mesh_obj, arm_obj)
+        has_local_transform = not local_matrix.is_identity
         is_direct_armature_child = mesh_obj.parent is arm_obj
         is_structure_child = bool(mesh_obj.parent and mesh_obj.parent.type == "EMPTY")
         bake_local_transform = has_local_transform and (
@@ -384,7 +398,7 @@ def _build_mesh_from_objects(
         if bake_local_transform:
             temp_mesh = mesh_obj.data.copy()
             try:
-                temp_mesh.transform(mesh_obj.matrix_local)
+                temp_mesh.transform(local_matrix)
                 mesh.submeshes.extend(
                     _build_submeshes_from_object(mesh_obj, arm_obj, mesh_data=temp_mesh)
                 )
@@ -400,7 +414,7 @@ def _build_mesh_from_objects(
 
 def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object) -> EMD_File:
     emd = EMD_File()
-    emd.version = int(arm_obj.get("emd_file_version", 0x201))
+    emd.version = EMD_DEFAULT_VERSION
     has_structure_empties = _has_structure_empties(arm_obj)
 
     used_mesh_ptrs: set[int] = set()
@@ -459,9 +473,8 @@ def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object) -> EMD_File:
                 break
         if first_mesh_obj is not None:
             break
-    if first_mesh_obj is not None and "emd_file_version" in first_mesh_obj:
-        with contextlib.suppress(TypeError, ValueError):
-            emd.version = int(first_mesh_obj.get("emd_file_version"))
+    if first_mesh_obj is not None:
+        emd.version = first_mesh_obj.xv2_mesh.emd_version
 
     for model_name, mesh_entries in model_entries:
         model = EMD_Model()
@@ -485,7 +498,8 @@ def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object) -> EMD_File:
 def _build_esk_bytes_from_armature(arm_obj: bpy.types.Object) -> bytes:
     esk, _, _ = _build_skeleton_from_armature(arm_obj)
 
-    root_name_original = str(arm_obj.get("esk_root_name_original", "")).strip()
+    props = arm_obj.xv2_armature
+    root_name_original = props.nsk_root_name.strip()
     if root_name_original and esk.bones:
         esk.bones[0].name = root_name_original
 
@@ -493,19 +507,18 @@ def _build_esk_bytes_from_armature(arm_obj: bpy.types.Object) -> bytes:
     _add_missing_direct_mesh_bones_to_skeleton(esk, arm_obj)
     _apply_model_empty_transforms_to_skeleton(esk, arm_obj)
 
-    source_path = str(arm_obj.get("esk_source_path", "")).strip()
+    source_path = props.esk_template_path.strip()
     source_esk_data = _read_source_esk_blob(source_path)
     if source_esk_data:
         templated = _build_esk_bytes_from_template(source_esk_data, esk.bones)
         if templated is not None:
             return templated
 
-    version = int(arm_obj.get("esk_version", 37568)) & 0xFFFF
-    i10 = int(arm_obj.get("esk_i10", 0)) & 0xFFFF
-    i12 = int(arm_obj.get("esk_i12", 0)) & 0xFFFFFFFF
-    i24 = int(arm_obj.get("esk_i24", 0)) & 0xFFFFFFFF
-    default_skel_flag = 0 if arm_obj.get("ean_source") else 1
-    skeleton_flag = int(arm_obj.get("esk_skeleton_flag", default_skel_flag))
+    version = props.esk_version
+    i10 = props.esk_i10
+    i12 = props.esk_i12 & 0xFFFFFFFF
+    i24 = props.esk_i24 & 0xFFFFFFFF
+    skeleton_flag = props.skeleton_flag
     skeleton_id = get_or_create_skeleton_id(arm_obj)
 
     skeleton_bytes = _build_nsk_skeleton_bytes(

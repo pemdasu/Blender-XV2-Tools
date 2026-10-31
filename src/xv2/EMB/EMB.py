@@ -108,12 +108,8 @@ def emb_stem_from_path(emb_path: str) -> str:
 
 
 def _image_matches_emb_entry(image: bpy.types.Image, source_token: str, entry_index: int) -> bool:
-    try:
-        image_token = str(image.get("emb_source_token", ""))
-        image_index = int(image.get("emb_entry_index", -1))
-        return image_token == source_token and image_index == int(entry_index)
-    except (TypeError, ValueError, RuntimeError):
-        return False
+    props = image.xv2_image
+    return props.source_token == source_token and props.entry_index == int(entry_index)
 
 
 def _build_image_name(
@@ -323,11 +319,11 @@ def load_emb_image(
 
         image.name = image_name
         image.filepath = temp_path
-        image["emb_source"] = emb_path
-        image["emb_source_norm"] = normalized_source
-        image["emb_source_token"] = source_token
-        image["emb_entry_index"] = entry.index
-        image["emb_entry_name"] = entry.name
+        props = image.xv2_image
+        props.emb_path = emb_path
+        props.source_token = source_token
+        props.entry_index = entry.index
+        props.entry_name = entry.name
         image = _force_image_colorspace(image, image_colorspace)
         with contextlib.suppress(RuntimeError):
             image.pack()
@@ -401,9 +397,7 @@ def _extract_dyt_lines(
                 has_pixels = (
                     bool(existing.has_data) and len(existing.pixels) >= width * line_height * 4
                 )
-                same_source = (
-                    not source_token or str(existing.get("emb_source_token", "")) == source_token
-                )
+                same_source = not source_token or existing.xv2_image.source_token == source_token
             except (AttributeError, RuntimeError, TypeError, ValueError):
                 valid_size = False
                 has_pixels = False
@@ -420,7 +414,7 @@ def _extract_dyt_lines(
         )
         new_img.pixels = buf
         if source_token:
-            new_img["emb_source_token"] = source_token
+            new_img.xv2_image.source_token = source_token
         new_img.pack()
         new_img = _force_image_colorspace(new_img, "sRGB")
         results[label] = new_img

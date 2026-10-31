@@ -1,14 +1,6 @@
 import bpy
-from bpy.props import PointerProperty, StringProperty
 
-from ..xv2.consts import (
-    SCD_LINK_CONSTRAINT_NAME,
-    SCD_LINK_TARGET_ARMATURE_PROP,
-)
-
-
-def _armature_poll(_self, obj):
-    return obj and obj.type == "ARMATURE"
+from ..xv2.consts import SCD_LINK_CONSTRAINT_NAME
 
 
 def _remove_scd_constraints(pose_bone: bpy.types.PoseBone) -> None:
@@ -34,7 +26,7 @@ def link_scd_armatures(
         if bone.name in target.data.bones:
             mapped[bone.name] = bone.name
 
-    source[SCD_LINK_TARGET_ARMATURE_PROP] = target.name
+    source.xv2_armature.scd_target = target
     source_world = source.matrix_world.copy()
     source.parent = target
     source.matrix_parent_inverse = target.matrix_world.inverted()
@@ -62,74 +54,30 @@ def link_scd_armatures(
     return added, skipped
 
 
-class SCDLinkSettings(bpy.types.PropertyGroup):
-    source_armature: PointerProperty(  # type: ignore
-        name="SCD Armature",
-        type=bpy.types.Object,
-        poll=_armature_poll,
-    )
-    target_armature: PointerProperty(  # type: ignore
-        name="Target Armature",
-        type=bpy.types.Object,
-        poll=_armature_poll,
-    )
-    report: StringProperty(name="Status", default="")  # type: ignore
-
-
 class XV2_OT_scd_link_to_armature(bpy.types.Operator):
     bl_idname = "xv2.scd_link_to_armature"
     bl_label = "Link SCD"
+    bl_description = (
+        "Parent the active SCD armature to its target and copy the transforms of bones "
+        "with the same names"
+    )
+    bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
-        return hasattr(context.scene, "xv2_scd_link")
+        obj = context.object
+        return (
+            obj is not None and obj.type == "ARMATURE" and obj.xv2_armature.scd_target is not None
+        )
 
     def execute(self, context):
-        settings: SCDLinkSettings = context.scene.xv2_scd_link
-        source = settings.source_armature or (
-            context.object if context.object and context.object.type == "ARMATURE" else None
-        )
-        target = settings.target_armature
-
-        if source is None or target is None:
-            self.report({"ERROR"}, "Select both SCD and target armatures.")
-            return {"CANCELLED"}
-
-        added, skipped = link_scd_armatures(source, target)
-        settings.report = f"Linked {added} bone(s); skipped {skipped}."
-        self.report({"INFO"}, settings.report)
+        source = context.object
+        added, skipped = link_scd_armatures(source, source.xv2_armature.scd_target)
+        self.report({"INFO"}, f"Linked {added} bone(s), skipped {skipped}.")
         return {"FINISHED"}
 
 
-class VIEW3D_PT_scd_link(bpy.types.Panel):
-    bl_label = "SCD Link"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "SCD"
-
-    def draw(self, context):
-        layout = self.layout
-        settings: SCDLinkSettings = context.scene.xv2_scd_link
-
-        layout.prop(settings, "source_armature")
-        layout.prop(settings, "target_armature")
-        layout.operator(XV2_OT_scd_link_to_armature.bl_idname, icon="CON_TRANSFORM")
-
-        if settings.report:
-            layout.label(text=settings.report)
-        layout.label(text="Adds SCD copy-transform links and parents the armature.")
-
-
-classes = [
-    SCDLinkSettings,
-    XV2_OT_scd_link_to_armature,
-    VIEW3D_PT_scd_link,
-]
-
-
 __all__ = [
-    "SCDLinkSettings",
     "XV2_OT_scd_link_to_armature",
-    "VIEW3D_PT_scd_link",
     "link_scd_armatures",
 ]

@@ -17,6 +17,9 @@ from ..EAN.exporter import export_ean
 from ..ESK import DEFAULT_BONE_EXTRA_BYTES, ESK_File
 from ..ESK.exporter import get_or_create_skeleton_id
 
+# (bone index, parameter, component, [(frame, value)])
+EmaCommand = tuple[int, int, int, list[tuple[int, float]]]
+
 
 def _pad_data(data: bytearray, alignment: int) -> None:
     padding = (-len(data)) % alignment
@@ -124,10 +127,8 @@ def _build_ema_skeleton_bytes(skeleton: ESK_File) -> bytes:
     return bytes(out)
 
 
-def _build_ema_animation_bytes(animation, bone_index_by_name: dict[str, int]) -> bytes:
-    commands: list[tuple[int, int, int, list[tuple[int, float]]]] = []
-    end_frame = 0
-
+def _collect_obj_commands(animation, bone_index_by_name: dict[str, int]) -> list[EmaCommand]:
+    commands: list[EmaCommand] = []
     for node in animation.nodes:
         bone_index = bone_index_by_name.get(node.bone_name)
         if bone_index is None:
@@ -150,19 +151,27 @@ def _build_ema_animation_bytes(animation, bone_index_by_name: dict[str, int]) ->
                 )
             for axis, values in enumerate(axis_values):
                 commands.append((int(bone_index), int(parameter), axis, values))
-                end_frame = max(end_frame, max(frame for frame, _value in values))
+    return commands
 
-    if not commands:
-        return b""
 
+def _pack_value(value: float, float_type: int) -> bytes:
+    if float_type == EMA_FLOAT16:
+        return struct.pack("<H", float_to_half(value))
+    return struct.pack("<f", value)
+
+
+def _build_animation_record(
+    commands: list[EmaCommand], anim_type: int, float_type: int, name: str
+) -> bytes:
+    end_frame = max(frame for *_keys, values in commands for frame, _value in values)
     out = bytearray()
     out.extend(struct.pack("<H", end_frame & 0xFFFF))
     out.extend(struct.pack("<H", len(commands) & 0xFFFF))
     values_count_field = len(out)
     out.extend(struct.pack("<I", 0))  # value count
-    out.extend(struct.pack("<B", EMA_ANIM_TYPE_OBJ))
+    out.extend(struct.pack("<B", anim_type))
     out.extend(struct.pack("<B", 0))  # light unknown
-    out.extend(struct.pack("<H", EMA_FLOAT16))
+    out.extend(struct.pack("<H", float_type))
     name_offset_field = len(out)
     out.extend(struct.pack("<I", 0))
     values_offset_field = len(out)
@@ -170,8 +179,8 @@ def _build_ema_animation_bytes(animation, bone_index_by_name: dict[str, int]) ->
 
     command_ptrs_start = len(out)
     out.extend(b"\x00" * (4 * len(commands)))
-    values: list[int] = []
-    value_index_by_half: dict[int, int] = {}
+    values: list[bytes] = []
+    value_index_by_bytes: dict[bytes, int] = {}
 
     for command_index, (bone_index, parameter, axis, keyframes) in enumerate(commands):
         command_start = len(out)
@@ -206,14 +215,14 @@ def _build_ema_animation_bytes(animation, bone_index_by_name: dict[str, int]) ->
         struct.pack_into("<H", out, index_offset_field, index_offset & 0xFFFF)
 
         for _frame, value in keyframes:
-            half_value = float_to_half(float(value))
-            value_index = value_index_by_half.get(half_value)
+            packed = _pack_value(float(value), float_type)
+            value_index = value_index_by_bytes.get(packed)
             if value_index is None:
                 value_index = len(values)
                 if value_index > 0xFFFF:
                     raise ValueError("EMA export value table exceeded 65535 unique entries.")
-                values.append(half_value)
-                value_index_by_half[half_value] = value_index
+                values.append(packed)
+                value_index_by_bytes[packed] = value_index
             out.extend(struct.pack("<H", value_index & 0xFFFF))
             out.extend(struct.pack("<B", 0))  # padding
             out.extend(struct.pack("<B", 0))  # linear interpolation
@@ -224,14 +233,11 @@ def _build_ema_animation_bytes(animation, bone_index_by_name: dict[str, int]) ->
     struct.pack_into("<I", out, values_count_field, len(values))
     struct.pack_into("<I", out, values_offset_field, len(out))
     for value in values:
-        out.extend(struct.pack("<H", value))
+        out.extend(value)
     _pad_data(out, 4)
 
-    animation_name = str(animation.name or animation.index)
-    if animation_name:
-        name_blob = animation_name.encode("utf8", errors="ignore")
-        if len(name_blob) > 255:
-            name_blob = name_blob[:255]
+    name_blob = name.encode("utf8", errors="ignore")[:255]
+    if name_blob:
         struct.pack_into("<I", out, name_offset_field, len(out))
         out.extend(b"\x00" * 10)
         out.extend(struct.pack("<B", len(name_blob)))
@@ -256,18 +262,36 @@ def ean_to_ema_bytes(
         bone.name: bone.index for bone in ean_file.skeleton.bones if getattr(bone, "name", None)
     }
     animations_by_index: dict[int, bytes] = {}
-    max_index = -1
     for animation in ean_file.animations:
-        animation_blob = _build_ema_animation_bytes(animation, bone_index_by_name)
-        if not animation_blob:
-            continue
-        animations_by_index[int(animation.index)] = animation_blob
-        max_index = max(max_index, int(animation.index))
+        commands = _collect_obj_commands(animation, bone_index_by_name)
+        if commands:
+            animations_by_index[int(animation.index)] = _build_animation_record(
+                commands, EMA_ANIM_TYPE_OBJ, EMA_FLOAT16, str(animation.name or animation.index)
+            )
+    return _build_ema_file_bytes(
+        EMA_TYPE_OBJ,
+        animations_by_index,
+        _build_ema_skeleton_bytes(ean_file.skeleton),
+        version=version,
+        i_20=i_20,
+        i_24=i_24,
+        i_28=i_28,
+    )
 
-    if max_index < 0:
+
+def _build_ema_file_bytes(
+    ema_type: int,
+    animations_by_index: dict[int, bytes],
+    skeleton_bytes: bytes,
+    *,
+    version: int,
+    i_20: int = 0,
+    i_24: int = 0,
+    i_28: int = 0,
+) -> bytes:
+    if not animations_by_index:
         raise ValueError("No exportable animation data was found.")
-
-    animation_count = max_index + 1
+    animation_count = max(animations_by_index) + 1
     out = bytearray()
     out.extend(struct.pack("<I", EMA_SIGNATURE))
     out.extend(struct.pack("<H", 0xFFFE))
@@ -276,7 +300,7 @@ def ean_to_ema_bytes(
     skeleton_offset_field = len(out)
     out.extend(struct.pack("<I", 0))
     out.extend(struct.pack("<H", animation_count & 0xFFFF))
-    out.extend(struct.pack("<H", EMA_TYPE_OBJ))
+    out.extend(struct.pack("<H", ema_type))
     out.extend(struct.pack("<I", int(i_20)))
     out.extend(struct.pack("<I", int(i_24)))
     out.extend(struct.pack("<I", int(i_28)))
@@ -292,7 +316,7 @@ def ean_to_ema_bytes(
 
     _pad_data(out, 16)
     struct.pack_into("<I", out, skeleton_offset_field, len(out))
-    out.extend(_build_ema_skeleton_bytes(ean_file.skeleton))
+    out.extend(skeleton_bytes)
     return bytes(out)
 
 
@@ -316,16 +340,13 @@ def export_ema(
 
         ean_file = read_ean(temp_path, link_skeleton=True)
         ean_file.skeleton.skeleton_id = get_or_create_skeleton_id(arm_obj)
-        version = int(arm_obj.get("ema_version", 0x92C0))
-        i_20 = int(arm_obj.get("ema_i20", 0))
-        i_24 = int(arm_obj.get("ema_i24", 0))
-        i_28 = int(arm_obj.get("ema_i28", 0))
+        props = arm_obj.xv2_armature
         ema_bytes = ean_to_ema_bytes(
             ean_file,
-            version=version,
-            i_20=i_20,
-            i_24=i_24,
-            i_28=i_28,
+            version=props.ema_version & 0xFFFFFFFF,
+            i_20=props.ema_i20 & 0xFFFFFFFF,
+            i_24=props.ema_i24 & 0xFFFFFFFF,
+            i_28=props.ema_i28 & 0xFFFFFFFF,
         )
         Path(filepath).write_bytes(ema_bytes)
         return True, None

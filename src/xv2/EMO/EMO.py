@@ -387,6 +387,28 @@ def _find_common_bone_ancestor(
     return skeleton.bones[common_index].name if common_index is not None else ""
 
 
+def _is_rigid_to_bone(
+    vertex_flags: int,
+    vertices: list[EMD_Vertex],
+    bone_names: list[str],
+    linked_bone_name: str,
+) -> bool:
+    # Import gives rigid EMO parts one full weight to the part bone. Export those as rigid parts.
+    if not (vertex_flags & VERTEX_BLENDWEIGHT) or not linked_bone_name:
+        return False
+    if bone_names != [linked_bone_name]:
+        return False
+    return all(
+        sum(
+            weight
+            for bone_id, weight in zip(vertex.bone_ids, vertex.bone_weights, strict=False)
+            if bone_id == 0
+        )
+        >= 0.999
+        for vertex in vertices
+    )
+
+
 def convert_emd_to_emo_parts(emd: EMD_File, skeleton: ESK_File) -> tuple[list[EMOPart], int]:
     bone_index_by_name = {
         bone.name: bone.index for bone in skeleton.bones if getattr(bone, "name", None)
@@ -437,19 +459,30 @@ def convert_emd_to_emo_parts(emd: EMD_File, skeleton: ESK_File) -> tuple[list[EM
                     if len(material_name) > 32:
                         material_name = material_name[:32]
 
+                    vertex_flags = int(submesh.vertex_flags)
+                    bones = [
+                        int(bone_index_by_name[name])
+                        for name in (tri_group.bone_names or [])
+                        if name in bone_index_by_name
+                    ]
+                    if _is_rigid_to_bone(
+                        vertex_flags,
+                        submesh.vertices or [],
+                        tri_group.bone_names or [],
+                        linked_bone_name,
+                    ):
+                        vertex_flags &= ~VERTEX_BLENDWEIGHT
+                        bones = []
+
                     emg_submesh = EMGSubmesh(
                         material_name=material_name,
                         texture_list_index=0,
                         faces=indices,
-                        bones=[
-                            int(bone_index_by_name[name])
-                            for name in (tri_group.bone_names or [])
-                            if name in bone_index_by_name
-                        ],
+                        bones=bones,
                     )
 
                     emg_mesh = EMGMesh(
-                        vertex_flags=int(submesh.vertex_flags),
+                        vertex_flags=vertex_flags,
                         vertices=[_clone_vertex(vertex) for vertex in (submesh.vertices or [])],
                         texture_lists=[texture_samplers],
                         submeshes=[emg_submesh],
@@ -560,16 +593,14 @@ def _encode_vertex_blob(vertices: list[EMD_Vertex], flags: int) -> bytes:
                     )
                 )
         if flags & VERTEX_TEXUV:
-            uv_u = float(vertex.uv[0])
-            uv_v = 1.0 - float(vertex.uv[1])
+            uv_u, uv_v = (float(value) for value in vertex.uv)
             if compressed:
                 blob.extend(struct.pack("<H", float_to_half(uv_u)))
                 blob.extend(struct.pack("<H", float_to_half(uv_v)))
             else:
                 blob.extend(struct.pack("<2f", uv_u, uv_v))
         if flags & VERTEX_TEX2UV:
-            uv2_u = float(vertex.uv2[0])
-            uv2_v = 1.0 - float(vertex.uv2[1])
+            uv2_u, uv2_v = (float(value) for value in vertex.uv2)
             if compressed:
                 blob.extend(struct.pack("<H", float_to_half(uv2_u)))
                 blob.extend(struct.pack("<H", float_to_half(uv2_v)))

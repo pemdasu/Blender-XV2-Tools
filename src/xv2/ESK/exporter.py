@@ -1,4 +1,3 @@
-import secrets
 import struct
 from pathlib import Path
 
@@ -6,36 +5,25 @@ import bpy
 import mathutils
 
 from ..EAN.exporter_char import _build_skeleton_from_armature
-from .ESK import ESK_SIGNATURE, ESK_Bone
+from .ESK import ESK_SIGNATURE, ESK_Bone, new_skeleton_id
 
 
 def _align16_size(size: int) -> int:
     return (size + 15) & ~15
 
 
-def _read_arm_int_prop(arm_obj: bpy.types.Object, key: str, default: int) -> int:
-    try:
-        return int(arm_obj.get(key, default))
-    except (TypeError, ValueError):
-        return int(default)
-
-
-def _read_arm_u64_prop(arm_obj: bpy.types.Object, key: str, default: int) -> int:
-    raw = arm_obj.get(key, default)
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        try:
-            return int(str(raw).strip())
-        except (TypeError, ValueError):
-            return int(default)
-
-
 def get_or_create_skeleton_id(arm_obj: bpy.types.Object) -> int:
-    skeleton_id = _read_arm_u64_prop(arm_obj, "esk_skeleton_id", 0)
+    props = arm_obj.xv2_armature
+    text = props.skeleton_id.strip()
+    try:
+        skeleton_id = int(text) if text else 0
+    except ValueError as exc:
+        raise ValueError(f"Skeleton ID '{text}' is not a whole number.") from exc
+    if not 0 <= skeleton_id < (1 << 64):
+        raise ValueError(f"Skeleton ID {skeleton_id} does not fit in 64 bits.")
     if skeleton_id == 0:
-        skeleton_id = secrets.randbits(64) or 1
-        arm_obj["esk_skeleton_id"] = str(skeleton_id)
+        skeleton_id = new_skeleton_id()
+        props.skeleton_id = str(skeleton_id)
     return skeleton_id
 
 
@@ -171,6 +159,8 @@ def _export_using_source_template(
     filepath: str,
     source_path: str,
     bones: list[ESK_Bone],
+    skeleton_flag: int,
+    skeleton_id: int,
 ) -> bool:
     src = Path(source_path)
     if not src.is_file():
@@ -203,6 +193,9 @@ def _export_using_source_template(
         out[rel_off : rel_off + len(rel_blob)] = rel_blob
         if abs_off:
             out[abs_off : abs_off + len(abs_blob)] = abs_blob
+        skel_off = struct.unpack_from("<I", data, 16)[0]
+        struct.pack_into("<h", out, skel_off + 2, skeleton_flag)
+        struct.pack_into("<Q", out, skel_off + 28, skeleton_id)
 
         Path(filepath).write_bytes(out)
         return True
@@ -219,21 +212,19 @@ def export_esk(
 
     try:
         esk, _skeleton_bytes, _rest_locals = _build_skeleton_from_armature(arm_obj)
-        source_path = str(arm_obj.get("esk_source_path", "")).strip()
+        props = arm_obj.xv2_armature
+        skeleton_flag = props.skeleton_flag
+        skeleton_id = get_or_create_skeleton_id(arm_obj)
+        source_path = props.esk_template_path.strip()
         if source_path and _export_using_source_template(
-            filepath,
-            source_path,
-            esk.bones,
+            filepath, source_path, esk.bones, skeleton_flag, skeleton_id
         ):
             return True, None
 
-        version = _read_arm_int_prop(arm_obj, "esk_version", 37568) & 0xFFFF
-        i10 = _read_arm_int_prop(arm_obj, "esk_i10", 0) & 0xFFFF
-        i12 = _read_arm_int_prop(arm_obj, "esk_i12", 0) & 0xFFFFFFFF
-        i24 = _read_arm_int_prop(arm_obj, "esk_i24", 0) & 0xFFFFFFFF
-        default_skel_flag = 0 if arm_obj.get("ean_source") else 1
-        skeleton_flag = _read_arm_int_prop(arm_obj, "esk_skeleton_flag", default_skel_flag)
-        skeleton_id = get_or_create_skeleton_id(arm_obj)
+        version = props.esk_version
+        i10 = props.esk_i10
+        i12 = props.esk_i12 & 0xFFFFFFFF
+        i24 = props.esk_i24 & 0xFFFFFFFF
 
         skeleton_bytes = _build_esk_skeleton_bytes(
             esk.bones,

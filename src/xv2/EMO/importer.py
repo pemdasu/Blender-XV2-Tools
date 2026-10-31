@@ -2,7 +2,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from ..props import to_s32
 from .EMO import parse_emo
+
+
+def _store_bone_rest_scales(arm_obj, skeleton) -> None:
+    # Edit bones cannot hold scale, so store it on the bone and apply it again on export.
+    for esk_bone in skeleton.bones:
+        bone = arm_obj.data.bones.get(esk_bone.name)
+        if bone is None:
+            continue
+        bone.xv2_bone.rest_scale = esk_bone.matrix.to_scale()
 
 
 def import_emo(
@@ -48,9 +58,9 @@ def import_emo(
     )
 
     if arm_obj is not None:
-        arm_obj["emo_source_path"] = path
-        arm_obj["emo_version"] = int(emo.version)
-        arm_obj["emo_i24"] = int(emo.i_24)
+        arm_obj.xv2_armature.emo_version = to_s32(emo.version)
+        arm_obj.xv2_armature.emo_i24 = to_s32(emo.i_24)
+        _store_bone_rest_scales(arm_obj, emo.skeleton)
 
     if return_armature:
         return arm_obj, esk

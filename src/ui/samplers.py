@@ -5,15 +5,15 @@ from bpy.props import (
     IntProperty,
 )
 
-from ..xv2.EMD import (
-    EMD_TextureSamplerDef,
-    set_sampler_custom_properties,
-)
+from ..xv2.EMD import EMD_TextureSamplerDef
+from ..xv2.EMD.material_sync import update_samplers
 
 
 class EMDTextureSamplerPropertyGroup(bpy.types.PropertyGroup):
     flag0: IntProperty(name="Flag0", default=0, min=0, max=255)  # type: ignore
-    texture_index: IntProperty(name="Texture Index", default=0, min=0, max=255)  # type: ignore
+    texture_index: IntProperty(  # type: ignore
+        name="Texture Index", default=0, min=0, max=255, update=update_samplers
+    )
     address_mode_u: EnumProperty(  # type: ignore
         name="Address U",
         items=(
@@ -22,6 +22,7 @@ class EMDTextureSamplerPropertyGroup(bpy.types.PropertyGroup):
             ("2", "Clamp", ""),
         ),
         default="0",
+        update=update_samplers,
     )
     address_mode_v: EnumProperty(  # type: ignore
         name="Address V",
@@ -31,6 +32,7 @@ class EMDTextureSamplerPropertyGroup(bpy.types.PropertyGroup):
             ("2", "Clamp", ""),
         ),
         default="0",
+        update=update_samplers,
     )
     filtering_min: EnumProperty(  # type: ignore
         name="Filter Min",
@@ -40,6 +42,7 @@ class EMDTextureSamplerPropertyGroup(bpy.types.PropertyGroup):
             ("2", "Linear", ""),
         ),
         default="2",
+        update=update_samplers,
     )
     filtering_mag: EnumProperty(  # type: ignore
         name="Filter Mag",
@@ -49,17 +52,16 @@ class EMDTextureSamplerPropertyGroup(bpy.types.PropertyGroup):
             ("2", "Linear", ""),
         ),
         default="2",
+        update=update_samplers,
     )
-    scale_u: FloatProperty(name="Scale U", default=1.0)  # type: ignore
-    scale_v: FloatProperty(name="Scale V", default=1.0)  # type: ignore
+    scale_u: FloatProperty(name="Scale U", default=1.0, update=update_samplers)  # type: ignore
+    scale_v: FloatProperty(name="Scale V", default=1.0, update=update_samplers)  # type: ignore
 
 
-def sampler_defs_to_collection(container, samplers: list[EMD_TextureSamplerDef]):
-    if not hasattr(container, "emd_texture_samplers"):
-        return
-    container.emd_texture_samplers.clear()
+def sampler_defs_to_collection(material, samplers: list[EMD_TextureSamplerDef]):
+    material.emd_texture_samplers.clear()
     for sampler in samplers:
-        item = container.emd_texture_samplers.add()
+        item = material.emd_texture_samplers.add()
         item.flag0 = int(sampler.flag0)
         item.texture_index = int(sampler.texture_index)
         item.address_mode_u = str(int(sampler.address_mode_u))
@@ -70,11 +72,9 @@ def sampler_defs_to_collection(container, samplers: list[EMD_TextureSamplerDef])
         item.scale_v = float(sampler.scale_v)
 
 
-def collection_to_sampler_defs(container) -> list[EMD_TextureSamplerDef]:
+def collection_to_sampler_defs(material) -> list[EMD_TextureSamplerDef]:
     samplers: list[EMD_TextureSamplerDef] = []
-    if not hasattr(container, "emd_texture_samplers"):
-        return samplers
-    for item in container.emd_texture_samplers:
+    for item in material.emd_texture_samplers:
         sampler = EMD_TextureSamplerDef()
         sampler.flag0 = int(item.flag0)
         sampler.texture_index = int(item.texture_index)
@@ -88,42 +88,16 @@ def collection_to_sampler_defs(container) -> list[EMD_TextureSamplerDef]:
     return samplers
 
 
-def refresh_sampler_custom_properties_from_collection(target):
-    samplers = collection_to_sampler_defs(target)
-    if samplers:
-        set_sampler_custom_properties(target, samplers)
-
-
-def sync_sampler_data(container, counterpart=None):
-    if container is None:
-        return
-    samplers = collection_to_sampler_defs(container)
-    if samplers:
-        set_sampler_custom_properties(container, samplers)
-        if counterpart is not None and hasattr(counterpart, "emd_texture_samplers"):
-            sampler_defs_to_collection(counterpart, samplers)
-            set_sampler_custom_properties(counterpart, samplers)
-
-
-def get_sampler_container(context):
-    obj = context.object
-    if obj is None:
-        return None, None
-    mat = obj.active_material
-    if mat is not None and hasattr(mat, "emd_texture_samplers"):
-        return mat, obj
-    if hasattr(obj, "emd_texture_samplers"):
-        return obj, mat
-    return None, None
+def active_material(context):
+    return context.material or (context.object.active_material if context.object else None)
 
 
 class EMD_UL_texture_samplers(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        sampler = item
         if self.layout_type in {"DEFAULT", "COMPACT"}:
             layout.label(
-                text=f"{index}: Tex {sampler.texture_index}, "
-                f"Scale U {sampler.scale_u}, Scale V {sampler.scale_v}"
+                text=f"{index}: Tex {item.texture_index}, "
+                f"Scale U {item.scale_u}, Scale V {item.scale_v}"
             )
         elif self.layout_type == "GRID":
             layout.alignment = "CENTER"
@@ -133,111 +107,37 @@ class EMD_UL_texture_samplers(bpy.types.UIList):
 class EMD_OT_texture_sampler_add(bpy.types.Operator):
     bl_idname = "emd_texture_sampler.add"
     bl_label = "Add Texture Sampler"
-    bl_description = "Add a texture sampler entry to the active object"
+    bl_description = "Add a texture sampler to the active material"
+
+    @classmethod
+    def poll(cls, context):
+        return active_material(context) is not None
 
     def execute(self, context):
-        container, counterpart = get_sampler_container(context)
-        if container is None:
-            return {"CANCELLED"}
-        new_item = container.emd_texture_samplers.add()
-        new_item.texture_index = 0
-        container.emd_texture_samplers_index = len(container.emd_texture_samplers) - 1
-        sync_sampler_data(container, counterpart)
+        material = active_material(context)
+        material.emd_texture_samplers.add()
+        material.emd_texture_samplers_index = len(material.emd_texture_samplers) - 1
         return {"FINISHED"}
 
 
 class EMD_OT_texture_sampler_remove(bpy.types.Operator):
     bl_idname = "emd_texture_sampler.remove"
     bl_label = "Remove Texture Sampler"
-    bl_description = "Remove the selected texture sampler from the active object"
+    bl_description = "Remove the selected texture sampler from the active material"
 
     @classmethod
     def poll(cls, context):
-        container, _counterpart = get_sampler_container(context)
-        return container and container.emd_texture_samplers
+        material = active_material(context)
+        return material is not None and len(material.emd_texture_samplers) > 0
 
     def execute(self, context):
-        container, counterpart = get_sampler_container(context)
-        if container is None:
+        material = active_material(context)
+        index = material.emd_texture_samplers_index
+        if not 0 <= index < len(material.emd_texture_samplers):
             return {"CANCELLED"}
-        index = container.emd_texture_samplers_index
-        if index < 0 or index >= len(container.emd_texture_samplers):
-            return {"CANCELLED"}
-        container.emd_texture_samplers.remove(index)
-        container.emd_texture_samplers_index = max(0, index - 1)
-        sync_sampler_data(container, counterpart)
+        material.emd_texture_samplers.remove(index)
+        material.emd_texture_samplers_index = max(0, index - 1)
         return {"FINISHED"}
-
-
-class VIEW3D_PT_emd_texture_samplers(bpy.types.Panel):
-    bl_label = "Xenoverse 2 EMD"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "EMD"
-
-    @classmethod
-    def poll(cls, context):
-        obj = context.object
-        return obj is not None
-
-    def draw(self, context):
-        layout = self.layout
-        container, _ = get_sampler_container(context)
-
-        if container is None:
-            layout.label(text="No sampler data available.")
-            return
-        is_material = isinstance(container, bpy.types.Material)
-        header = "Material" if is_material else "Object"
-
-        box_sampler = layout.box()
-        box_sampler.label(text=f"{header} Texture Samplers", icon="TEXTURE")
-
-        row = box_sampler.row()
-        row.template_list(
-            "EMD_UL_texture_samplers",
-            "",
-            container,
-            "emd_texture_samplers",
-            container,
-            "emd_texture_samplers_index",
-            rows=4,
-        )
-
-        col = row.column(align=True)
-        col.operator(EMD_OT_texture_sampler_add.bl_idname, icon="ADD", text="")
-        col.operator(EMD_OT_texture_sampler_remove.bl_idname, icon="REMOVE", text="")
-
-        if container.emd_texture_samplers:
-            active_idx = container.emd_texture_samplers_index
-            if 0 <= active_idx < len(container.emd_texture_samplers):
-                sampler = container.emd_texture_samplers[active_idx]
-                inner = box_sampler.box()
-                inner.prop(sampler, "texture_index")
-                inner.prop(sampler, "flag0")
-                inner.prop(sampler, "address_mode_u")
-                inner.prop(sampler, "address_mode_v")
-                inner.prop(sampler, "filtering_min")
-                inner.prop(sampler, "filtering_mag")
-                inner.prop(sampler, "scale_u")
-                inner.prop(sampler, "scale_v")
-
-        emm_box = layout.box()
-        emm_box.label(text="EMM Parameters", icon="SHADING_RENDERED")
-        if hasattr(container, "get"):
-            emm_box.prop(container, '["emm_name"]', text="Name")
-            emm_box.prop(container, '["emm_shader"]', text="Shader")
-            displayed = False
-            for key in sorted(container.keys()):
-                if not key.startswith("emm_param_"):
-                    continue
-                label = key.replace("emm_param_", "", 1)
-                emm_box.prop(container, f'["{key}"]', text=label)
-                displayed = True
-            if not displayed:
-                emm_box.label(text="No EMM data.", icon="INFO")
-        else:
-            emm_box.label(text="No EMM data.", icon="INFO")
 
 
 class PROPERTIES_PT_emd_texture_samplers(bpy.types.Panel):
@@ -248,75 +148,50 @@ class PROPERTIES_PT_emd_texture_samplers(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        mat = context.material or (context.object.active_material if context.object else None)
-        return mat is not None
+        return active_material(context) is not None
 
     def draw(self, context):
         layout = self.layout
-        mat = context.material or (context.object.active_material if context.object else None)
-        # obj = context.object
-        container = mat if mat and hasattr(mat, "emd_texture_samplers") else None
-        # counterpart = obj if obj and hasattr(obj, "emd_texture_samplers") else None
+        material = active_material(context)
 
-        if container is None:
-            layout.label(text="No sampler data on material.")
-            return
-        box_sampler = layout.box()
-        box_sampler.label(text="Material Texture Samplers", icon="TEXTURE")
-
-        row = box_sampler.row()
+        box = layout.box()
+        box.label(text="Texture Samplers", icon="TEXTURE")
+        row = box.row()
         row.template_list(
             "EMD_UL_texture_samplers",
             "",
-            container,
+            material,
             "emd_texture_samplers",
-            container,
+            material,
             "emd_texture_samplers_index",
             rows=4,
         )
-
         col = row.column(align=True)
         col.operator(EMD_OT_texture_sampler_add.bl_idname, icon="ADD", text="")
         col.operator(EMD_OT_texture_sampler_remove.bl_idname, icon="REMOVE", text="")
 
-        if container.emd_texture_samplers:
-            active_idx = container.emd_texture_samplers_index
-            if 0 <= active_idx < len(container.emd_texture_samplers):
-                sampler = container.emd_texture_samplers[active_idx]
-                inner = box_sampler.box()
-                inner.prop(sampler, "texture_index")
-                inner.prop(sampler, "flag0")
-                inner.prop(sampler, "address_mode_u")
-                inner.prop(sampler, "address_mode_v")
-                inner.prop(sampler, "filtering_min")
-                inner.prop(sampler, "filtering_mag")
-                inner.prop(sampler, "scale_u")
-                inner.prop(sampler, "scale_v")
+        index = material.emd_texture_samplers_index
+        if 0 <= index < len(material.emd_texture_samplers):
+            sampler = material.emd_texture_samplers[index]
+            inner = box.box()
+            for name in (
+                "texture_index",
+                "flag0",
+                "address_mode_u",
+                "address_mode_v",
+                "filtering_min",
+                "filtering_mag",
+                "scale_u",
+                "scale_v",
+            ):
+                inner.prop(sampler, name)
 
         emm_box = layout.box()
-        emm_box.label(text="EMM Parameters", icon="SHADING_RENDERED")
-        if hasattr(container, "get"):
-            emm_box.prop(container, '["emm_name"]', text="Name")
-            emm_box.prop(container, '["emm_shader"]', text="Shader")
-            displayed = False
-            for key in sorted(container.keys()):
-                if not key.startswith("emm_param_"):
-                    continue
-                label = key.replace("emm_param_", "", 1)
-                emm_box.prop(container, f'["{key}"]', text=label)
-                displayed = True
-            if not displayed:
-                emm_box.label(text="No EMM data.", icon="INFO")
-        else:
-            emm_box.label(text="No EMM data.", icon="INFO")
-
-
-class EMD_OT_texture_sampler_sync_props(bpy.types.Operator):
-    bl_idname = "emd_texture_sampler.sync_props"
-    bl_label = "Refresh Custom Properties"
-    bl_description = "Regenerate custom properties on the object/material from the list"
-
-    def execute(self, context):
-        container, counterpart = get_sampler_container(context)
-        sync_sampler_data(container, counterpart)
-        return {"FINISHED"}
+        emm_box.label(text="EMM Material", icon="SHADING_RENDERED")
+        props = material.xv2_material
+        emm_box.prop(props, "emm_name", text="Name")
+        emm_box.prop(props, "emm_shader", text="Shader")
+        if not props.emm_params:
+            emm_box.label(text="No EMM parameters.", icon="INFO")
+        for param in props.emm_params:
+            emm_box.prop(param, "value", text=param.name)

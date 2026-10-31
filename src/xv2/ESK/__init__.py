@@ -6,6 +6,7 @@ from .ESK import (
     build_armature,
     parse_esk,
     parse_esk_bytes,
+    store_esk_header,
 )
 from .importer import import_esk
 
@@ -25,6 +26,7 @@ __all__ = [
     "parse_esk",
     "parse_esk_bytes",
     "build_armature",
+    "store_esk_header",
     "export_esk",
     "import_esk",
 ]

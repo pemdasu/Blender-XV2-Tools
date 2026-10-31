@@ -24,7 +24,8 @@ from ..EMB import (
     read_emb,
 )
 from ..EMM import locate_emm, parse_emm
-from ..ESK import ESK_File, build_armature, parse_esk
+from ..ESK import ESK_File, build_armature, parse_esk, store_esk_header
+from ..NSK.importer import _to_float
 from ..NSK.importer import (
     apply_nsk_placeholder_material as _apply_nsk_placeholder_material,
 )
@@ -43,7 +44,9 @@ from ..NSK.importer import (
 from ..NSK.importer import (
     submesh_has_blend_weights as _submesh_has_blend_weights,
 )
-from .EMD import EMD_File, EMD_Submesh, parse_emd, set_sampler_custom_properties
+from .EMD import EMD_File, EMD_Submesh, parse_emd
+from .material_sync import apply_emm_params, apply_sampler_settings, sync_paused
+from .vfx_shader import VFX_SAMPLER1_NODE, VFX_TEMPLATE, build_vfx_material, is_vfx_shader
 
 _BIND_SCALE_EPS = 1e-3
 
@@ -137,13 +140,14 @@ def _grow_tiny_mesh(obj: bpy.types.Object, arm_obj: bpy.types.Object, esk: ESK_F
     if not used:
         return
 
-    names = sorted(used)
-    flat: list[float] = []
-    for name in names:
+    bind_bones = obj.xv2_mesh.bind_bones
+    bind_bones.clear()
+    for name in sorted(used):
         pivot, bind = used[name]
-        flat.extend((pivot.x, pivot.y, pivot.z, bind))
-    obj["xv2_bind_bones"] = names
-    obj["xv2_bind_data"] = flat
+        item = bind_bones.add()
+        item.name = name
+        item.pivot = pivot
+        item.scale = bind
 
 
 def bind_weights(
@@ -268,9 +272,15 @@ def _make_shader_material(
     if (
         reuse_materials
         and existing is not None
-        and str(existing.get("_xv2_shader_template_name", "")) == template_name
+        and existing.xv2_material.shader_template == template_name
     ):
         return existing
+
+    if template_name == VFX_TEMPLATE:
+        mat = bpy.data.materials.new(name=material_name)
+        build_vfx_material(mat)
+        mat.xv2_material.shader_template = template_name
+        return mat
 
     template = _get_shader_template(template_name)
     # If the cached template was removed, refresh the cache and try again.
@@ -291,12 +301,11 @@ def _make_shader_material(
         if mat:
             mat.name = material_name
             mat.use_fake_user = False
-            mat["_xv2_shader_template"] = True
-            mat["_xv2_shader_template_name"] = template_name
+            mat.xv2_material.shader_template = template_name
             return mat
     material = bpy.data.materials.new(name=material_name)
     material.use_nodes = True
-    material["_xv2_shader_template_name"] = template_name
+    material.xv2_material.shader_template = template_name
     if material.node_tree:
         material.node_tree.nodes.clear()
         material.node_tree.links.clear()
@@ -318,6 +327,8 @@ def _resolve_shader_template(
         return force_shader_template
     if "UNIF_ENV" in shader_name:
         return "unif_env_shader"
+    if is_vfx_shader(shader_name):
+        return VFX_TEMPLATE
     format_tag = (source_format or "EMD").strip().upper()
     # Hook for format-specific shader defaults.
     if format_tag == "NSK":
@@ -434,28 +445,6 @@ def _image_from_sampler(
     )
 
 
-def _configure_uv_scroll(mat, params, sampler_defs):
-    mapping = mat.node_tree.nodes["XV2_SCROLL_UV"]
-    scale_u = sampler_defs[0].scale_u if sampler_defs else 1.0
-    scale_v = sampler_defs[0].scale_v if sampler_defs else 1.0
-    mapping.inputs["Scale"].default_value = (scale_u, scale_v, 1.0)
-    # EMD import flips V, so Blender uses a positive V scroll and a tile offset.
-    for index, name in enumerate(("TexScrl0U", "TexScrl0V")):
-        speed = float(params.get(name, 0.0))
-        driver = mapping.inputs["Location"].driver_add("default_value", index).driver
-        driver.type = "SCRIPTED"
-        while driver.variables:
-            driver.variables.remove(driver.variables[0])
-        for variable_name, path in (("fps", "render.fps"), ("fps_base", "render.fps_base")):
-            variable = driver.variables.new()
-            variable.name = variable_name
-            variable.targets[0].id_type = "SCENE"
-            variable.targets[0].id = bpy.context.scene
-            variable.targets[0].data_path = path
-        offset = 0.0 if index == 0 else 1.0 - scale_v
-        driver.expression = f"{offset!r} + frame * fps_base / fps * {speed!r}"
-
-
 def _apply_shader_material(
     mat: bpy.types.Material,
     sampler_defs,
@@ -484,22 +473,7 @@ def _apply_shader_material(
     msk_toggle = nodes.get("XV2_MSK_EMB_TOGGLE")
     shader_name = (getattr(emm_info, "shader", "") or "").upper()
     params = {param.name: param.value for param in emm_info.params} if emm_info else {}
-    if shader_name == "TOON_UNIF_SCROLL":
-        _configure_uv_scroll(mat, params, sampler_defs)
-    alpha_node = nodes.get("XV2_ALPHA_BLEND")
-    if alpha_node:
-        alpha_enabled = int(params.get("AlphaBlend", 0)) == 1
-        blend_type = int(params.get("AlphaBlendType", 0))
-        supported = shader_name.startswith("TOON_UNIF") and blend_type == 0
-        alpha_node.inputs["Enabled"].default_value = float(alpha_enabled and supported)
-        if alpha_enabled and not supported and warn:
-            warn(
-                f"Alpha blending for '{shader_name}' with blend type {blend_type} is not supported."
-            )
-        if bpy.app.version >= (4, 2, 0):
-            mat.surface_render_method = "BLENDED" if alpha_enabled and supported else "DITHERED"
-        else:
-            mat.blend_method = "BLEND" if alpha_enabled and supported else "OPAQUE"
+    apply_emm_params(mat, shader_name, params, sampler_defs, warn=warn)
     use_unif_env = "UNIF_ENV" in shader_name
     use_toon_uniffx = "TOON_UNIFFX" in shader_name
     toon_uniffx_dyt_entry = None
@@ -538,6 +512,11 @@ def _apply_shader_material(
         if use_unif_env:
             with contextlib.suppress(AttributeError, TypeError, ValueError):
                 emb_node.extension = "EXTEND"
+    sampler1_node = nodes.get(VFX_SAMPLER1_NODE)
+    if sampler1_node is not None:
+        sampler1_img = _image_from_sampler(sampler_defs, 1, emb_main, warn=warn)
+        if sampler1_img:
+            _configure_image(sampler1_node, sampler1_img, is_dyt=False)
     use_dual = dual_img is not None and emm_info and "d2_" in (emm_info.shader or "")
     if dual_node and dual_img and use_dual:
         _configure_image(dual_node, dual_img, is_dyt=False)
@@ -552,17 +531,7 @@ def _apply_shader_material(
             msk_toggle.inputs[0].default_value = 1.0 if use_msk else 0.0
 
     # Apply DYT lines based on MatScale1X (default 0)
-    mat_scale = 0
-    if emm_info:
-        for param in emm_info.params:
-            if param.name == "MatScale1X":
-                with contextlib.suppress(TypeError, ValueError):
-                    mat_scale = int(round(float(param.value)))
-                break
-    # Fallback: use custom prop on material if present
-    if mat_scale == 0 and "emm_param_MatScale1X" in mat:
-        with contextlib.suppress(TypeError, ValueError):
-            mat_scale = int(round(float(mat.get("emm_param_MatScale1X", 0))))
+    mat_scale = int(round(_to_float(params.get("MatScale1X"))))
 
     def _apply_dyt_entry(dyt_entry, source_emb_path: str) -> None:
         base_name = os.path.splitext(dyt_entry.name or f"DATA{dyt_entry.index:03d}.dds")[0]
@@ -580,7 +549,7 @@ def _apply_shader_material(
             dyt_image,
             f"{emb_stem_from_path(source_emb_path)}_toon",
             block_index=block_idx,
-            source_token=str(dyt_image.get("emb_source_token", "")),
+            source_token=dyt_image.xv2_image.source_token,
         )
         primary = lines.get("p") or next(iter(lines.values()), None)
         rim = lines.get("r")
@@ -623,35 +592,6 @@ def _apply_shader_material(
                 warn(f"DYT entry DATA000 was not found in '{emb_name}'. Skipping DYT import.")
         else:
             _apply_dyt_entry(dyt_entries[selected_idx], emb_dyt.path)
-
-    def _skip_matcol_import() -> bool:
-        return use_unif_env or use_toon_uniffx
-
-    def _apply_params_to_group(group_name: str) -> None:
-        group_node = nodes.get(group_name)
-        if not (group_node and hasattr(group_node, "inputs") and emm_info):
-            return
-        for param in emm_info.params:
-            if "ON/OFF" in param.name:
-                continue
-            if _skip_matcol_import() and param.name.startswith("MatCol"):
-                continue
-            try:
-                val = float(param.value)
-            except (TypeError, ValueError):
-                continue
-            if param.name in group_node.inputs:
-                with contextlib.suppress(TypeError, ValueError, AttributeError):
-                    group_node.inputs[param.name].default_value = val
-        if _skip_matcol_import():
-            for input_name in ("MatCol0R", "MatCol0G", "MatCol0B"):
-                if input_name in group_node.inputs:
-                    with contextlib.suppress(TypeError, ValueError, AttributeError):
-                        group_node.inputs[input_name].default_value = 0.0
-
-    _apply_params_to_group("XV2_BASIC_SHADER")
-    _apply_params_to_group("XV2_BASIC_EYE_SHADER")
-    _apply_params_to_group("TOON_UNIF_ENV")
 
 
 def _validate_face_indices(
@@ -698,6 +638,7 @@ def _clamp_merge_distance(mesh: bpy.types.Mesh, requested: float) -> float:
     return min(requested, shortest_edge * MERGE_DISTANCE_MIN_EDGE_RATIO)
 
 
+@sync_paused()
 def import_emd(
     path: str,
     esk_override: str = "",
@@ -791,8 +732,10 @@ def import_emd(
     if not emm_path:
         emm_path = locate_emm(path) or ""
 
-    emm_materials = parse_emm(emm_path) if emm_path else []
+    emm_file = parse_emm(emm_path) if emm_path else None
+    emm_materials = emm_file.materials if emm_file else []
     emm_by_name = {mat.name.lower(): mat for mat in emm_materials}
+    emm_index_by_name = {mat.name.lower(): index for index, mat in enumerate(emm_materials)}
 
     folder = os.path.dirname(path)
     base = os.path.basename(path)
@@ -817,17 +760,11 @@ def import_emd(
             arm_obj = build_armature(esk, arm_name, preserve_bone_axes=preserve_bone_axes)
         if source_tag == "NSK":
             arm_obj.name = stem or arm_name
-            arm_obj["esk_root_name_original"] = arm_name
-            arm_obj["nsk_source_name"] = stem or ""
+            arm_obj.xv2_armature.nsk_root_name = arm_name
+            arm_obj.xv2_armature.nsk_name = stem or ""
         else:
             arm_obj.name = arm_name
-        arm_obj["esk_source_path"] = path
-        arm_obj["esk_version"] = int(esk.version)
-        arm_obj["esk_i10"] = int(esk.i_10)
-        arm_obj["esk_i12"] = int(esk.i_12)
-        arm_obj["esk_i24"] = int(esk.i_24)
-        arm_obj["esk_skeleton_flag"] = int(esk.skeleton_flag)
-        arm_obj["esk_skeleton_id"] = str(int(esk.skeleton_id))
+        store_esk_header(arm_obj, esk, path)
         arm_obj.rotation_euler[0] = math.radians(90.0)
         if arm_obj.data:
             arm_obj.data.display_type = "STICK"
@@ -848,17 +785,11 @@ def import_emd(
                     arm_obj = build_armature(esk, arm_name, preserve_bone_axes=preserve_bone_axes)
                 if source_tag == "NSK":
                     arm_obj.name = stem or arm_name
-                    arm_obj["esk_root_name_original"] = arm_name
-                    arm_obj["nsk_source_name"] = stem or ""
+                    arm_obj.xv2_armature.nsk_root_name = arm_name
+                    arm_obj.xv2_armature.nsk_name = stem or ""
                 else:
                     arm_obj.name = arm_name
-                arm_obj["esk_source_path"] = esk_path
-                arm_obj["esk_version"] = int(esk.version)
-                arm_obj["esk_i10"] = int(esk.i_10)
-                arm_obj["esk_i12"] = int(esk.i_12)
-                arm_obj["esk_i24"] = int(esk.i_24)
-                arm_obj["esk_skeleton_flag"] = int(esk.skeleton_flag)
-                arm_obj["esk_skeleton_id"] = str(int(esk.skeleton_id))
+                store_esk_header(arm_obj, esk, esk_path)
                 arm_obj.rotation_euler[0] = math.radians(90.0)
                 if arm_obj.data:
                     arm_obj.data.display_type = "STICK"
@@ -1097,7 +1028,11 @@ def import_emd(
                                 uv2_layer.data[loop.index].uv = built_uv2s[loop.vertex_index]
 
                 # Vertex colors
-                if built_positions and any(color != (1.0, 1.0, 1.0, 1.0) for color in built_colors):
+                # VFX materials read the Col layer, so EMO meshes always get one.
+                if built_positions and (
+                    source_tag == "EMO"
+                    or any(color != (1.0, 1.0, 1.0, 1.0) for color in built_colors)
+                ):
                     col_layer = me.color_attributes.new(
                         name="Col",
                         domain="CORNER",
@@ -1121,7 +1056,9 @@ def import_emd(
                         bind_weights_built(
                             obj, sub, arm_obj, esk, built_source_indices, built_palette_groups
                         )
-                    _grow_tiny_mesh(obj, arm_obj, esk)
+                    # The game draws EMO parts as bone world @ vertex, with no bind shrink.
+                    if source_tag != "EMO":
+                        _grow_tiny_mesh(obj, arm_obj, esk)
                     remove_unused_vertex_groups(obj)
 
                 if split_submeshes:
@@ -1161,7 +1098,7 @@ def import_emd(
                 shared_material = None
                 if source_tag == "EMD" and stem.lower().endswith("_scd") and not emm_path:
                     existing = bpy.data.materials.get(sub.name)
-                    if existing is not None and existing.get("emm_shader"):
+                    if existing is not None and existing.xv2_material.emm_shader:
                         shared_material = existing if reuse_materials else existing.copy()
                     else:
                         _warn_once(
@@ -1186,16 +1123,22 @@ def import_emd(
                     me.materials.append(material)
 
                 if emm_info:
-                    material["emm_name"] = emm_info.name
-                    material["emm_shader"] = emm_info.shader
-                    material["emm_params"] = [
-                        {"name": p.name, "type": int(p.type), "value": p.value}
-                        for p in emm_info.params
-                    ]
-                    for p in emm_info.params:
-                        key = f"emm_param_{p.name}"
-                        if key not in material:
-                            material[key] = p.value
+                    material_props = material.xv2_material
+                    material_props.emm_name = emm_info.name
+                    material_props.emm_shader = emm_info.shader
+                    material_props.emm_params.clear()
+                    for param in emm_info.params:
+                        item = material_props.emm_params.add()
+                        item.name = param.name
+                        item.type = param.type
+                        item.value = param.value
+                    material_props.emm_index = emm_index_by_name[emm_info.name.lower()]
+                    material_props.emm_i66 = emm_info.i_66
+                    material_props.emm_version = emm_file.version
+                    material_props.emm_header_size = emm_file.header_size
+                    material_props.has_emm_extra_data = emm_file.extra_data is not None
+                    if emm_file.extra_data is not None:
+                        material_props.emm_extra_data = emm_file.extra_data
                 if shared_material is None and source_behavior.use_placeholder_material:
                     _apply_nsk_placeholder_material(
                         material,
@@ -1218,12 +1161,12 @@ def import_emd(
                     )
 
                 if shared_material is None and sub.texture_sampler_defs:
-                    set_sampler_custom_properties(material, sub.texture_sampler_defs)
                     sampler_defs_to_collection(material, sub.texture_sampler_defs)
-                material["emd_vertex_flags"] = int(sub.vertex_flags)
-                if sub.triangle_groups and sub.triangle_groups[0].bone_names:
-                    material["emd_bone_palette"] = list(sub.triangle_groups[0].bone_names)
-                obj["emd_file_version"] = int(emd.version)
+                    apply_sampler_settings(
+                        material, material.xv2_material.emm_shader, sub.texture_sampler_defs
+                    )
+                material.xv2_material.vertex_flags = sub.vertex_flags
+                obj.xv2_mesh.emd_version = emd.version
 
                 imported_objects.append(obj)
 

@@ -308,9 +308,6 @@ def apply_nsk_placeholder_material(
     out_node.location = (760, 0)
 
     if not sampler_defs:
-        mat["nsk_placeholder_profile"] = "stage_basic"
-        mat["nsk_source_shader_name"] = str(emm_shader or "")
-        mat["nsk_placeholder_has_uv2"] = bool(has_uv2)
         return
 
     profile_name, slot_roles = _get_stage_shader_roles(
@@ -364,11 +361,6 @@ def apply_nsk_placeholder_material(
                     links.new(uv_out, tex_node.inputs["Vector"])
 
         texture_nodes.append(tex_node)
-        mat[f"nsk_sampler_{sampler_index:02d}_role"] = role_name
-        mat[f"nsk_sampler_{sampler_index:02d}_texture_index"] = tex_index
-        mat[f"nsk_sampler_{sampler_index:02d}_uv_group"] = uv_group_name
-        mat[f"nsk_sampler_{sampler_index:02d}_scale_u"] = float(getattr(sampler, "scale_u", 1.0))
-        mat[f"nsk_sampler_{sampler_index:02d}_scale_v"] = float(getattr(sampler, "scale_v", 1.0))
 
     def _valid_texture_node(slot_index: int) -> bpy.types.Node | None:
         if slot_index < 0 or slot_index >= len(texture_nodes):
@@ -824,10 +816,6 @@ def apply_nsk_placeholder_material(
 
     if surface_color is not None:
         _connect_surface_to_output(surface_color)
-
-    mat["nsk_placeholder_profile"] = profile_name
-    mat["nsk_source_shader_name"] = str(emm_shader or "")
-    mat["nsk_placeholder_has_uv2"] = bool(has_uv2)
 
 
 def find_armature_bone(arm_obj: bpy.types.Object | None, bone_name: str):

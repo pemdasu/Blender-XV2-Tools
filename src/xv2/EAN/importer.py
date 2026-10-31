@@ -7,8 +7,9 @@ import mathutils
 
 from ...ui import link_scd_armatures
 from ...utils.blender_warnings import warn_on_error
-from ..consts import SCD_LINK_TARGET_ARMATURE_PROP
 from ..ESK import build_armature
+from ..ESK.ESK import rest_scale_matrix
+from ..props import to_s32
 from .EAN import ComponentType, EANAnimation, EANFile, EANNode, read_ean
 
 
@@ -191,9 +192,9 @@ def _apply_camera_keyframes(camera: bpy.types.Object, anim: EANAnimation, action
     _prep_action_data(camera.data, data_action_name)
 
     if camera.animation_data and camera.animation_data.action:
-        camera.animation_data.action["ean_index"] = anim.index
+        camera.animation_data.action.xv2_action.ean_index = anim.index
     if camera.data and camera.data.animation_data and camera.data.animation_data.action:
-        camera.data.animation_data.action["ean_index"] = anim.index
+        camera.data.animation_data.action.xv2_action.ean_index = anim.index
 
     pos_comp = _get_component(node, ComponentType.Position)
     scale_comp = _get_component(node, ComponentType.Scale)
@@ -209,11 +210,10 @@ def _apply_camera_keyframes(camera: bpy.types.Object, anim: EANAnimation, action
         for keyframe in scale_comp.keyframes:
             roll_deg = -math.degrees(keyframe.x)
             fov_deg = math.degrees(keyframe.y)
-            if hasattr(camera.data, "xv2_roll") and hasattr(camera.data, "xv2_fov"):
-                camera.data.xv2_roll = roll_deg
-                camera.data.xv2_fov = fov_deg
-                camera.data.keyframe_insert(data_path="xv2_roll", frame=keyframe.frame_index)
-                camera.data.keyframe_insert(data_path="xv2_fov", frame=keyframe.frame_index)
+            camera.data.xv2_roll = roll_deg
+            camera.data.xv2_fov = fov_deg
+            camera.data.keyframe_insert(data_path="xv2_roll", frame=keyframe.frame_index)
+            camera.data.keyframe_insert(data_path="xv2_fov", frame=keyframe.frame_index)
 
     if camera.animation_data and camera.animation_data.action:
         camera.animation_data.action.name = action_name
@@ -231,7 +231,7 @@ def _apply_target_keyframes(target: bpy.types.Object, anim: EANAnimation, action
     target.rotation_mode = "XYZ"
 
     if target.animation_data and target.animation_data.action:
-        target.animation_data.action["ean_index"] = anim.index
+        target.animation_data.action.xv2_action.ean_index = anim.index
 
     comp = _get_component(node, ComponentType.Rotation) or _get_component(
         node, ComponentType.Position
@@ -242,40 +242,25 @@ def _apply_target_keyframes(target: bpy.types.Object, anim: EANAnimation, action
             target.keyframe_insert(data_path="location", frame=keyframe.frame_index)
 
 
-def import_cam_ean(path: str) -> list[bpy.types.Object]:
-    ean: EANFile = read_ean(path, link_skeleton=False)
-    created: list[bpy.types.Object] = []
-
-    if not ean.is_camera:
-        return created
-
-    target_name = "CameraTarget"
-    camera_name = "Node"
-
+def create_camera_rig() -> tuple[bpy.types.Object, bpy.types.Object, bpy.types.Object]:
     rig = bpy.data.objects.new("CameraRig", None)
     rig.empty_display_type = "PLAIN_AXES"
     rig.empty_display_size = 0.01
-    rig["ean_source"] = os.path.abspath(path)
     bpy.context.collection.objects.link(rig)
-    created.append(rig)
 
-    target = bpy.data.objects.new(target_name, None)
+    target = bpy.data.objects.new("CameraTarget", None)
     target.empty_display_type = "PLAIN_AXES"
     target.empty_display_size = 0.25
-    target["ean_source"] = os.path.abspath(path)
     bpy.context.collection.objects.link(target)
     target.parent = rig
-    created.append(target)
 
-    cam_data = bpy.data.cameras.new(camera_name)
-    cam_obj = bpy.data.objects.new(camera_name, cam_data)
+    cam_data = bpy.data.cameras.new("Node")
+    cam_obj = bpy.data.objects.new("Node", cam_data)
     cam_data.sensor_fit = "VERTICAL"
     cam_data.sensor_width = 32.0
     cam_data.sensor_height = 32.0
-    cam_obj["ean_source"] = os.path.abspath(path)
     bpy.context.collection.objects.link(cam_obj)
     cam_obj.parent = rig
-    created.append(cam_obj)
 
     track = cam_obj.constraints.new(type="TRACK_TO")
     track.target = target
@@ -283,53 +268,42 @@ def import_cam_ean(path: str) -> list[bpy.types.Object]:
     track.up_axis = "UP_Y"
     track.use_target_z = True
 
+    lens_driver = cam_data.driver_add("lens").driver
+    lens_driver.type = "SCRIPTED"
+    lens_driver.expression = "(sensor*0.5)/tan(max(1e-6, radians(fov)*0.5))"
+    var_fov = lens_driver.variables.new()
+    var_fov.name = "fov"
+    var_fov.targets[0].id_type = "CAMERA"
+    var_fov.targets[0].id = cam_data
+    var_fov.targets[0].data_path = "xv2_fov"
+    var_sensor = lens_driver.variables.new()
+    var_sensor.name = "sensor"
+    var_sensor.targets[0].id_type = "CAMERA"
+    var_sensor.targets[0].id = cam_data
+    var_sensor.targets[0].data_path = "sensor_height"
+
+    roll_driver = target.driver_add("rotation_euler", 1).driver
+    roll_driver.type = "SCRIPTED"
+    roll_driver.expression = "radians(roll)"
+    var_roll = roll_driver.variables.new()
+    var_roll.name = "roll"
+    var_roll.targets[0].id_type = "CAMERA"
+    var_roll.targets[0].id = cam_data
+    var_roll.targets[0].data_path = "xv2_roll"
+
+    return rig, target, cam_obj
+
+
+def import_cam_ean(path: str) -> list[bpy.types.Object]:
+    ean: EANFile = read_ean(path, link_skeleton=False)
+    if not ean.is_camera:
+        return []
+
+    rig, target, cam_obj = create_camera_rig()
     for anim in ean.animations:
-        cam_action_name = f"Node_{anim.name}"
-        target_action_name = f"Target_{anim.name}"
-        _apply_camera_keyframes(cam_obj, anim, cam_action_name)
-        _apply_target_keyframes(target, anim, target_action_name)
-
-    if cam_obj.data:
-        fcurves = cam_obj.data.animation_data.drivers if cam_obj.data.animation_data else []
-        for fc in list(fcurves):
-            if fc.data_path == "lens":
-                cam_obj.data.animation_data.drivers.remove(fc)
-        lens_fc = cam_obj.data.driver_add("lens")
-        lens_driver = lens_fc.driver
-        lens_driver.type = "SCRIPTED"
-        lens_driver.expression = "(sensor*0.5)/tan(max(1e-6, radians(fov)*0.5))"
-        while lens_driver.variables:
-            lens_driver.variables.remove(lens_driver.variables[0])
-        var_fov = lens_driver.variables.new()
-        var_fov.name = "fov"
-        var_fov.targets[0].id_type = "CAMERA"
-        var_fov.targets[0].id = cam_obj.data
-        var_fov.targets[0].data_path = "xv2_fov"
-        var_sensor = lens_driver.variables.new()
-        var_sensor.name = "sensor"
-        var_sensor.targets[0].id_type = "CAMERA"
-        var_sensor.targets[0].id = cam_obj.data
-        var_sensor.targets[0].data_path = "sensor_height"
-
-        if target.animation_data is None:
-            target.animation_data_create()
-        drv_curves = target.animation_data.drivers
-        for fc in list(drv_curves):
-            if fc.data_path == "rotation_euler" and fc.array_index == 1:
-                drv_curves.remove(fc)
-        roll_fc = target.driver_add("rotation_euler", 1)
-        roll_driver = roll_fc.driver
-        roll_driver.type = "SCRIPTED"
-        roll_driver.expression = "radians(roll)"
-        while roll_driver.variables:
-            roll_driver.variables.remove(roll_driver.variables[0])
-        var_roll = roll_driver.variables.new()
-        var_roll.name = "roll"
-        var_roll.targets[0].id_type = "CAMERA"
-        var_roll.targets[0].id = cam_obj.data
-        var_roll.targets[0].data_path = "xv2_roll"
-
-    return created
+        _apply_camera_keyframes(cam_obj, anim, f"Node_{anim.name}")
+        _apply_target_keyframes(target, anim, f"Target_{anim.name}")
+    return [rig, target, cam_obj]
 
 
 def import_ean_animations(
@@ -385,7 +359,7 @@ def import_ean_data(
         for obj in bpy.data.objects:
             if obj.type != "ARMATURE":
                 continue
-            if str(obj.get(SCD_LINK_TARGET_ARMATURE_PROP, "")).strip() != target_obj.name:
+            if obj.xv2_armature.scd_target != target_obj:
                 continue
             if obj.name not in seen:
                 sources.append(obj)
@@ -427,9 +401,12 @@ def import_ean_data(
             with contextlib.suppress(RuntimeError):
                 bpy.data.armatures.remove(arm_data, do_unlink=True)
 
-    arm_obj["ean_source"] = os.path.abspath(source_path)
-    arm_obj["ean_i08"] = int(ean.i_08)
-    arm_obj["ean_i17"] = int(ean.i_17)
+    props = arm_obj.xv2_armature
+    if not props.is_property_set("skeleton_flag"):
+        props.skeleton_flag = 0
+    props.ean_template_path = os.path.abspath(source_path)
+    props.ean_version = to_s32(ean.i_08)
+    props.ean_i17 = ean.i_17
 
     action_prefix = arm_obj.name or ean_arm_name
     for anim in sorted(ean.animations, key=lambda a: a.index):
@@ -476,6 +453,8 @@ def import_ean_data(
             ).inverted_safe()
 
             pose_bone.rotation_mode = "QUATERNION"
+            parent_rest_scale = rest_scale_matrix(bone.parent)
+            own_rest_scale = rest_scale_matrix(bone)
 
             for frame in sorted(frames):
                 anim_frames.add(frame)
@@ -488,6 +467,13 @@ def import_ean_data(
                     mathutils.Quaternion((rot_vals[3], rot_vals[0], rot_vals[1], rot_vals[2])),
                     mathutils.Vector(scale_vals[:3]),
                 )
+
+                # The game skins with its scaled rest pose.
+                # Blender skins with the unscaled rest pose.
+                if parent_rest_scale is not None:
+                    baked_local = parent_rest_scale @ baked_local
+                if own_rest_scale is not None:
+                    baked_local = baked_local @ own_rest_scale.inverted_safe()
 
                 delta = rest_inv @ baked_local
 
@@ -519,4 +505,4 @@ def import_ean_data(
     return arm_obj
 
 
-__all__ = ["import_cam_ean", "import_ean_animations", "import_ean_data"]
+__all__ = ["create_camera_rig", "import_cam_ean", "import_ean_animations", "import_ean_data"]

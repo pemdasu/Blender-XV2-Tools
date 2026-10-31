@@ -4,6 +4,8 @@ import bpy
 import bpy.utils.previews
 from bpy.types import Menu
 
+from .create import CLASSES as CREATE_CLASSES
+from .create import VIEW3D_MT_xv2_add
 from .ean import (
     CLASSES as EAN_CLASSES,
 )
@@ -17,6 +19,8 @@ from .ema import CLASSES as EMA_CLASSES
 from .ema import EXPORT_OT_ema, IMPORT_OT_ema
 from .emd import CLASSES as EMD_CLASSES
 from .emd import EXPORT_OT_emd, IMPORT_OT_emd
+from .emm import CLASSES as EMM_CLASSES
+from .emm import EXPORT_OT_emm
 from .emo import CLASSES as EMO_CLASSES
 from .emo import EXPORT_OT_emo, IMPORT_OT_emo
 from .esk import CLASSES as ESK_CLASSES
@@ -105,6 +109,11 @@ class XV2_MT_export_assets(Menu):
             icon_value=_entry_icon_ids["emd"],
         )
         layout.operator(
+            EXPORT_OT_emm.bl_idname,
+            text="Dragon Ball XV2 EMM (.emm)",
+            icon_value=_entry_icon_ids["emd"],
+        )
+        layout.operator(
             EXPORT_OT_esk.bl_idname,
             text="Dragon Ball XV2 ESK (.esk)",
             icon_value=_entry_icon_ids["esk"],
@@ -149,6 +158,10 @@ def menu_func(self, _context):
         text="Dragon Ball XV2 Assets",
         icon_value=_xv2_assets_icon_id,
     )
+
+
+def menu_func_add(self, _context):
+    self.layout.menu(VIEW3D_MT_xv2_add.bl_idname, icon_value=_xv2_assets_icon_id)
 
 
 def menu_func_export(self, _context):
@@ -197,11 +210,13 @@ def unregister_icons():
 OPERATOR_CLASSES = [
     *EMD_CLASSES,
     *EMO_CLASSES,
+    *EMM_CLASSES,
     *NSK_CLASSES,
     *FMP_CLASSES,
     *ESK_CLASSES,
     *EAN_CLASSES,
     *EMA_CLASSES,
+    *CREATE_CLASSES,
 ]
 
 MENU_CLASSES = [

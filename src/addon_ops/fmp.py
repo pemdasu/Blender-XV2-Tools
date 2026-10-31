@@ -260,9 +260,9 @@ class EXPORT_OT_map(Operator, ExportHelper):
         selected = context.object
         map_root = None
         if selected is not None:
-            if selected.get("fmp_source_path"):
+            if selected.xv2_map.role == "MAP":
                 map_root = selected
-            elif selected.parent and selected.parent.get("fmp_source_path"):
+            elif selected.parent and selected.parent.xv2_map.role == "MAP":
                 map_root = selected.parent
 
         ok, error = export_map(
