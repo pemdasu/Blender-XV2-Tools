@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import enum
+import posixpath
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ...utils.binary import f32, i16, i32, u16, u32
+from ...utils import read_cstring
+from ...utils.binary import f32, i16, i32, u16
 
 
 class Version(enum.IntEnum):
@@ -26,39 +28,8 @@ class PartType(enum.IntEnum):
     Boots = 9
 
 
-class PartTypeFlags(enum.IntFlag):
-    None_ = 0x0
-    FaceBase = 0x1
-    FaceForehead = 0x2
-    FaceEye = 0x4
-    FaceNose = 0x8
-    FaceEar = 0x10
-    Hair = 0x20
-    Bust = 0x40
-    Pants = 0x80
-    Rist = 0x100
-    Boots = 0x200
-    AllParts = (
-        FaceBase | FaceForehead | FaceEye | FaceNose | FaceEar | Hair | Bust | Pants | Rist | Boots
-    )
-
-
-class Race(enum.IntEnum):
-    Human = 0
-    Saiyan = 1
-    Namekian = 2
-    FriezaRace = 3
-    Majin = 4
-    Other = 5
-
-
-class Gender(enum.IntEnum):
-    Male = 0
-    Female = 1
-
-
 class PartFlags(enum.IntFlag):
-    Unk1 = 0x1
+    DytFromParent = 0x1
     DytFromTextureEmb = 0x2
     DytRampsFromTextureEmb = 0x4
     GreenScouterOverlay = 0x8
@@ -71,42 +42,10 @@ class PartFlags(enum.IntFlag):
 
 
 @dataclass
-class ColorSelector:
-    part_color_group: int
-    color_index: int
-
-
-@dataclass
-class CustomColor:
-    r: float = 0.0
-    g: float = 0.0
-    b: float = 0.0
-    a: float = 0.0
-
-    def is_black(self) -> bool:
-        return self.r == 0.0 and self.g == 0.0 and self.b == 0.0 and self.a == 0.0
-
-
-@dataclass
-class Colors:
-    id: int
-    color1: CustomColor
-    color2: CustomColor
-    color3: CustomColor
-    color4: CustomColor
-
-    def is_null(self) -> bool:
-        return all(c.is_black() for c in (self.color1, self.color2, self.color3, self.color4))
-
-
-@dataclass
 class PhysicsPart:
-    model1: int
-    model2: int
+    record: int
     texture: int
-    flags: PartFlags
-    hide_flags: PartTypeFlags
-    hide_mat_flags: PartTypeFlags
+    flags: int
     chara_code: str
     emd_path: str
     emm_path: str
@@ -117,488 +56,303 @@ class PhysicsPart:
 
 
 @dataclass
-class Unk3:
-    values: tuple[int, ...]
-
-
-@dataclass
 class Part:
-    part_type: PartType | None
+    record: int
+    part_type: PartType
     model: int
     model2: int
     texture: int
-    shader: int
-    flags: PartFlags
-    hide_flags: PartTypeFlags
-    hide_mat_flags: PartTypeFlags
-    f_36: float
-    f_40: float
-    i_44: int
-    i_48: int
+    flags: int
+    hide_flags: int
+    eye_move_x: float
+    eye_move_y: float
     chara_code: str
     emd_path: str
     emm_path: str
     emb_path: str
-    ean_path: str
-    color_selectors: list[ColorSelector] = field(default_factory=list)
     physics_parts: list[PhysicsPart] = field(default_factory=list)
-    unk3: list[Unk3] | None = None
-
-
-@dataclass
-class PartColor:
-    id: int
-    name: str
-    colors: list[Colors] = field(default_factory=list)
-
-
-@dataclass
-class BoneScale:
-    bone_name: str
-    scale_x: float
-    scale_y: float
-    scale_z: float
-
-
-@dataclass
-class Body:
-    id: int
-    body_scales: list[BoneScale] = field(default_factory=list)
-
-
-@dataclass
-class Bone:
-    bone_name: str
-    i_00: int
-    i_04: int
-    f_12: float
-    f_16: float
-    f_20: float
-    f_24: float
-    f_28: float
-    f_32: float
-    f_36: float
-    f_40: float
-    f_44: float
-
-
-@dataclass
-class SkeletonData:
-    i_00: int
-    bones: list[Bone] = field(default_factory=list)
 
 
 @dataclass
 class PartSet:
     id: int
+    record: int
     parts: dict[PartType, Part] = field(default_factory=dict)
 
-    def get(self, part_type: PartType) -> Part | None:
-        return self.parts.get(part_type)
+
+class ColliderShape(enum.IntEnum):
+    Box = 0
+    Sphere = 1
+    Cylinder = 2
+    Capsule = 3
+
+
+@dataclass
+class BoneScale:
+    record: int
+    bone_name: str
+    scale: tuple[float, float, float]
+
+
+@dataclass
+class Body:
+    id: int
+    record: int
+    bone_scales: list[BoneScale] = field(default_factory=list)
+
+
+@dataclass
+class Collider:
+    record: int
+    bone_name: str
+    collision_filter: int
+    shape: int
+    offset: tuple[float, float, float]
+    rotation: tuple[float, float, float]
+    size: tuple[float, float, float]
 
 
 @dataclass
 class BCSFile:
     version: Version = Version.XV2
-    race: Race | int = Race.Human
-    gender: Gender | int = Gender.Male
-    f_48: tuple[float, ...] = field(default_factory=lambda: (0.0,) * 7)
     part_sets: list[PartSet] = field(default_factory=list)
-    part_colors: list[PartColor] = field(default_factory=list)
     bodies: list[Body] = field(default_factory=list)
-    skeleton1: SkeletonData | None = None
-    skeleton2: SkeletonData | None = None
+    skeleton1: list[Collider] = field(default_factory=list)
+    skeleton2: list[Collider] = field(default_factory=list)
+
+
+PART_FIELDS = {
+    "model": ("<h", 0),
+    "model2": ("<h", 2),
+    "texture": ("<h", 4),
+    "flags": ("<I", 24),
+    "hide_flags": ("<i", 28),
+    "eye_move_x": ("<f", 36),
+    "eye_move_y": ("<f", 40),
+    "chara_code": ("code", 52),
+    "emd_path": ("string", 56),
+    "emm_path": ("string", 60),
+    "emb_path": ("string", 64),
+}
+PHYSICS_FIELDS = {
+    "texture": ("<h", 4),
+    "flags": ("<I", 24),
+    "chara_code": ("code", 36),
+    "emd_path": ("string", 40),
+    "emm_path": ("string", 44),
+    "emb_path": ("string", 48),
+    "ean_path": ("string", 52),
+    "bone_to_attach": ("string", 56),
+    "scd_path": ("string", 60),
+}
+
+SKELETONS = (1, 2)
+PART_SET_TABLE_FIELD = {Version.XV1: 20, Version.XV2: 24}
+BODY_TABLE_FIELD = {Version.XV1: 28, Version.XV2: 32}
+SKELETON_TABLE_FIELDS = {"skeleton1": 40, "skeleton2": 36}
+# XV1 files hold the SkeletonData1 record in the header, and no SkeletonData2.
+XV1_SKELETON1 = 64
+PART_SIZES = {Version.XV1: 80, Version.XV2: 88}
+SKELETON_BONE_FIELDS = {Version.XV1: (12, 16), Version.XV2: (48, 12)}
+
+
+def eye_move_scale(part: Part) -> tuple[float, float]:
+    x = part.eye_move_x * 1.25 if part.eye_move_x > 0 else 1.0
+    y = part.eye_move_y / 0.7 if part.eye_move_y > 0 else 1.0
+    return x, y
+
+
+PART_FILE_NAMES = {
+    PartType.FaceBase: "Face_base",
+    PartType.FaceForehead: "Face_forehead",
+    PartType.FaceEye: "Face_eye",
+    PartType.FaceNose: "Face_nose",
+    PartType.FaceEar: "Face_ear",
+    PartType.Hair: "Hair",
+    PartType.Bust: "Bust",
+    PartType.Pants: "Pants",
+    PartType.Rist: "Rist",
+    PartType.Boots: "Boots",
+}
+
+
+def part_files(part: Part) -> dict[str, str]:
+    if not part.emd_path and part.model < 0:
+        return {}
+    name = f"{part.chara_code}_{{:03d}}_{PART_FILE_NAMES[part.part_type]}"
+    emd = part.emd_path or name.format(part.model)
+    emb = part.emb_path or name.format(part.model2)
+    use_emb_dyt = part.flags & PartFlags.DytFromTextureEmb or not part.emd_path
+    names = {
+        ".emd": emd,
+        ".emm": part.emm_path or name.format(part.model),
+        ".emb": emb,
+        ".dyt.emb": emb if use_emb_dyt else emd,
+    }
+    return {ext: chara_file(part.chara_code, name, ext) for ext, name in names.items()}
+
+
+def physics_files(physics: PhysicsPart, parent: Part) -> dict[str, str]:
+    emd = physics.emd_path
+    use_emb_dyt = physics.flags & PartFlags.DytFromTextureEmb and physics.emb_path
+    names = {
+        ".emd": emd,
+        ".esk": emd,
+        ".emm": physics.emm_path or emd,
+        ".emb": physics.emb_path or emd,
+        ".dyt.emb": physics.emb_path if use_emb_dyt else emd,
+        ".scd": physics.scd_path,
+        ".ean": physics.ean_path,
+    }
+    files = {ext: chara_file(physics.chara_code, name, ext) for ext, name in names.items() if name}
+    if physics.flags & PartFlags.DytFromParent and (parent_files := part_files(parent)):
+        files[".dyt.emb"] = parent_files[".dyt.emb"]
+    return files
+
+
+def main_esk(chara_code: str) -> str:
+    return chara_file(chara_code, f"{chara_code}_000", ".esk")
+
+
+def chara_file(chara_code: str, name: str, ext: str) -> str:
+    return posixpath.normpath(f"data/chara/{chara_code}/{name}{ext}")
 
 
 def read_bcs(path: str | Path) -> BCSFile:
-    with open(path, "rb") as f:
-        data = f.read()
-    return read_bcs_bytes(data)
+    return read_bcs_bytes(Path(path).read_bytes())
 
 
 def read_bcs_bytes(data: bytes) -> BCSFile:
     return _BCSParser(data).parse()
 
 
-def _enum_value(enum_cls: type[enum.IntEnum], value: int) -> enum.IntEnum | int:
-    try:
-        return enum_cls(value)
-    except ValueError:
-        return value
-
-
 class _BCSParser:
-    _PART_ORDER = [
-        PartType.FaceBase,
-        PartType.FaceForehead,
-        PartType.FaceEye,
-        PartType.FaceNose,
-        PartType.FaceEar,
-        PartType.Hair,
-        PartType.Bust,
-        PartType.Pants,
-        PartType.Rist,
-        PartType.Boots,
-    ]
-
     def __init__(self, data: bytes):
         self.data = data
 
+    def _read_version(self) -> Version:
+        version_flag = i16(self.data, 6)
+        if version_flag == 72:
+            return Version.XV1
+        if version_flag in (0, 76):
+            return Version.XV2
+        raise ValueError(f"Unknown BCS version flag: {version_flag}")
+
     def parse(self) -> BCSFile:
         version = self._read_version()
-
-        partset_count = u16(self.data, 12)
-        partcolors_count = u16(self.data, 14)
-        body_count = u16(self.data, 16)
-
-        if version == Version.XV1:
-            partset_offset = i32(self.data, 20)
-            partcolors_offset = i32(self.data, 24)
-            body_offset = i32(self.data, 28)
-            skeleton2_offset = 0
-            skeleton1_offset = 64
-            f_48 = self._float_array(36, 7)
-            race_val = self.data[32] if len(self.data) > 32 else 0
-            gender_val = self.data[33] if len(self.data) > 33 else 0
-        else:
-            partset_offset = i32(self.data, 24)
-            partcolors_offset = i32(self.data, 28)
-            body_offset = i32(self.data, 32)
-            skeleton2_offset = i32(self.data, 36)
-            skeleton1_offset = i32(self.data, 40)
-            f_48 = self._float_array(48, 7)
-            race_val = self.data[44] if len(self.data) > 44 else 0
-            gender_val = self.data[45] if len(self.data) > 45 else 0
-
         bcs = BCSFile(
             version=version,
-            race=_enum_value(Race, race_val),
-            gender=_enum_value(Gender, gender_val),
-            f_48=tuple(f_48),
+            part_sets=self._parse_part_sets(i32(self.data, PART_SET_TABLE_FIELD[version])),
         )
-
-        self._parse_part_sets(bcs, partset_offset, partset_count)
-        self._parse_part_colors(bcs, partcolors_offset, partcolors_count)
-        self._parse_bodies(bcs, body_offset, body_count)
-
-        if skeleton1_offset != 0:
-            skeleton_ptr = (
-                skeleton1_offset if version == Version.XV1 else i32(self.data, skeleton1_offset)
-            )
-            if skeleton_ptr:
-                bcs.skeleton1 = self._parse_skeleton(skeleton_ptr, version)
-
-        if skeleton2_offset != 0:
-            skeleton_ptr = i32(self.data, skeleton2_offset)
-            if skeleton_ptr:
-                bcs.skeleton2 = self._parse_skeleton(skeleton_ptr, version)
-
+        body_table = i32(self.data, BODY_TABLE_FIELD[version])
+        bcs.bodies = [
+            self._parse_body(pointer, index)
+            for index in range(u16(self.data, 16))
+            if (pointer := i32(self.data, body_table + index * 4))
+        ]
+        if version == Version.XV1:
+            bcs.skeleton1 = self._parse_skeleton(XV1_SKELETON1, version)
+        else:
+            for name, table in SKELETON_TABLE_FIELDS.items():
+                table_offset = i32(self.data, table)
+                if table_offset and (pointer := i32(self.data, table_offset)):
+                    setattr(bcs, name, self._parse_skeleton(pointer, version))
         return bcs
 
-    def _parse_part_sets(self, bcs: BCSFile, table_offset: int, count: int) -> None:
-        offset = table_offset
-        for idx in range(count):
-            partset_ptr = i32(self.data, offset)
-            if partset_ptr != 0:
-                part_set = PartSet(id=idx)
-
-                part_count = i32(self.data, partset_ptr + 20)
-                if part_count != 10:
-                    raise ValueError(
-                        f"Part count mismatch on PartSet {idx}: expected 10, found {part_count}"
-                    )
-
-                table = partset_ptr + i32(self.data, partset_ptr + 24)
-                for i, part_type in enumerate(self._PART_ORDER):
-                    part_offset = i32(self.data, table + i * 4)
-                    part = self._parse_part(part_offset, partset_ptr, part_type, bcs.version)
-                    if part:
-                        part_set.parts[part_type] = part
-
-                bcs.part_sets.append(part_set)
-            offset += 4
-
-    def _parse_part(
-        self,
-        relative_offset: int,
-        part_base: int,
-        part_type: PartType,
-        version: Version,
-    ) -> Part | None:
-        if relative_offset == 0:
-            return None
-
-        offset = part_base + relative_offset
-        hide_flags = i32(self.data, offset + 28)
-        hide_mat_flags = i32(self.data, offset + 32)
-
-        if hide_flags > 0x3FF or hide_mat_flags > 0x3FF:
-            raise ValueError(
-                f"Unexpected hide flags on part {part_type}: {hide_flags}, {hide_mat_flags}"
-            )
-
-        color_count = u16(self.data, offset + 18)
-        color_offset = i32(self.data, offset + 20) + offset if color_count > 0 else 0
-        physics_count = u16(self.data, offset + 74)
-        physics_offset = i32(self.data, offset + 76) + offset if physics_count > 0 else 0
-
-        part = Part(
-            part_type=part_type,
-            model=i16(self.data, offset + 0),
-            model2=i16(self.data, offset + 2),
-            texture=i16(self.data, offset + 4),
-            shader=i16(self.data, offset + 16),
-            flags=PartFlags(u32(self.data, offset + 24)),
-            hide_flags=PartTypeFlags(hide_flags),
-            hide_mat_flags=PartTypeFlags(hide_mat_flags),
-            f_36=f32(self.data, offset + 36),
-            f_40=f32(self.data, offset + 40),
-            i_44=i32(self.data, offset + 44),
-            i_48=i32(self.data, offset + 48),
-            chara_code=self._read_fixed_string(offset + 52, 4, encoding="ascii"),
-            emd_path=self._string_rel(i32(self.data, offset + 56), offset),
-            emm_path=self._string_rel(i32(self.data, offset + 60), offset),
-            emb_path=self._string_rel(i32(self.data, offset + 64), offset),
-            ean_path=self._string_rel(i32(self.data, offset + 68), offset),
+    def _parse_body(self, offset: int, index: int) -> Body:
+        start = offset + i32(self.data, offset + 4)
+        entries = range(start, start + i16(self.data, offset + 2) * 16, 16)
+        return Body(
+            id=index,
+            record=offset,
+            bone_scales=[
+                BoneScale(
+                    record=entry,
+                    bone_name=self._string_rel(entry, 12),
+                    scale=self._floats(entry, 3),
+                )
+                for entry in entries
+            ],
         )
 
-        part.color_selectors = self._parse_color_selectors(color_offset, color_count)
-        part.physics_parts = self._parse_physics_parts(physics_offset, physics_count)
-
-        if version == Version.XV2:
-            unk3_count = u16(self.data, offset + 82)
-            unk3_offset = i32(self.data, offset + 84) + offset if unk3_count > 0 else 0
-            part.unk3 = self._parse_unk3(unk3_offset, unk3_count)
-
-        return part
-
-    def _parse_color_selectors(self, offset: int, count: int) -> list[ColorSelector]:
-        if count <= 0 or offset == 0:
-            return []
-
-        selectors: list[ColorSelector] = []
-        for _ in range(count):
-            selectors.append(
-                ColorSelector(
-                    part_color_group=u16(self.data, offset + 0),
-                    color_index=u16(self.data, offset + 2),
-                )
-            )
-            offset += 4
-        return selectors
-
-    def _parse_physics_parts(self, offset: int, count: int) -> list[PhysicsPart]:
-        if count <= 0 or offset == 0:
-            return []
-
-        parts: list[PhysicsPart] = []
-        for _ in range(count):
-            hide_flags = i32(self.data, offset + 28)
-            hide_mat_flags = i32(self.data, offset + 32)
-
-            if hide_flags > 0x200 or hide_mat_flags > 0x200:
-                raise ValueError(f"Unexpected physics hide flags: {hide_flags}, {hide_mat_flags}")
-
-            parts.append(
-                PhysicsPart(
-                    model1=i16(self.data, offset + 0),
-                    model2=i16(self.data, offset + 2),
-                    texture=i16(self.data, offset + 4),
-                    flags=PartFlags(u32(self.data, offset + 24)),
-                    hide_flags=PartTypeFlags(hide_flags),
-                    hide_mat_flags=PartTypeFlags(hide_mat_flags),
-                    chara_code=self._read_fixed_string(offset + 36, 4, encoding="ascii"),
-                    emd_path=self._string_rel(i32(self.data, offset + 40), offset),
-                    emm_path=self._string_rel(i32(self.data, offset + 44), offset),
-                    emb_path=self._string_rel(i32(self.data, offset + 48), offset),
-                    ean_path=self._string_rel(i32(self.data, offset + 52), offset),
-                    bone_to_attach=self._string_rel(i32(self.data, offset + 56), offset),
-                    scd_path=self._string_rel(i32(self.data, offset + 60), offset),
-                )
-            )
-            offset += 72
-
-        return parts
-
-    def _parse_unk3(self, offset: int, count: int) -> list[Unk3]:
-        if count <= 0 or offset == 0:
-            return []
-
-        entries: list[Unk3] = []
-        for _ in range(count):
-            entries.append(Unk3(values=tuple(self._int16_array(offset, 6))))
-            offset += 12
-        return entries
-
-    def _parse_part_colors(self, bcs: BCSFile, table_offset: int, count: int) -> None:
-        offset = table_offset
-        for idx in range(count):
-            color_ptr = i32(self.data, offset)
-            if color_ptr != 0:
-                name_offset = i32(self.data, color_ptr + 0) + color_ptr
-                name = self._read_cstring(name_offset)
-
-                color_count = u16(self.data, color_ptr + 10)
-                colors_offset = i32(self.data, color_ptr + 12) + color_ptr if color_count > 0 else 0
-                colors = self._parse_colors(colors_offset, color_count)
-
-                bcs.part_colors.append(PartColor(id=idx, name=name, colors=colors))
-            offset += 4
-
-    def _parse_colors(self, offset: int, count: int) -> list[Colors]:
-        entries: list[Colors] = []
-        if count <= 0 or offset == 0:
-            return entries
-
-        for idx in range(count):
-            color1 = CustomColor(*self._float_array(offset + 0, 4))
-            color2 = CustomColor(*self._float_array(offset + 16, 4))
-            color3 = CustomColor(*self._float_array(offset + 32, 4))
-            color4 = CustomColor(*self._float_array(offset + 48, 4))
-            entry = Colors(id=idx, color1=color1, color2=color2, color3=color3, color4=color4)
-            if not entry.is_null():
-                entries.append(entry)
-            offset += 80
-
-        return entries
-
-    def _parse_bodies(self, bcs: BCSFile, table_offset: int, count: int) -> None:
-        offset = table_offset
-        for idx in range(count):
-            body_ptr = i32(self.data, offset)
-            if body_ptr != 0:
-                body = self._parse_body(body_ptr, idx)
-                if body.body_scales:
-                    bcs.bodies.append(body)
-            offset += 4
-
-    def _parse_body(self, offset: int, index: int) -> Body:
-        body_scale_count = u16(self.data, offset + 2)
-        body_scale_offset = i32(self.data, offset + 4) + offset
-
-        body_scales: list[BoneScale] = []
-        for _ in range(body_scale_count):
-            bone_name = self._read_cstring(
-                i32(self.data, body_scale_offset + 12) + body_scale_offset
-            )
-            body_scales.append(
-                BoneScale(
-                    bone_name=bone_name,
-                    scale_x=f32(self.data, body_scale_offset + 0),
-                    scale_y=f32(self.data, body_scale_offset + 4),
-                    scale_z=f32(self.data, body_scale_offset + 8),
-                )
-            )
-            body_scale_offset += 16
-
-        return Body(id=index, body_scales=body_scales)
-
-    def _parse_skeleton(self, offset: int, version: Version) -> SkeletonData:
+    def _parse_skeleton(self, offset: int, version: Version) -> list[Collider]:
         relative_to = 32 if version == Version.XV1 else offset
-
-        i_00 = i16(self.data, offset)
-        bone_count = u16(self.data, offset + 2)
-        bone_offset = i32(self.data, offset + 4) + relative_to
-
-        bones: list[Bone] = []
-        for _ in range(bone_count):
-            if version == Version.XV1:
-                bone_name = self._read_cstring(i32(self.data, bone_offset + 12) + bone_offset)
-                bones.append(
-                    Bone(
-                        bone_name=bone_name,
-                        i_00=i32(self.data, bone_offset + 0),
-                        i_04=i32(self.data, bone_offset + 4),
-                        f_12=f32(self.data, bone_offset + 16),
-                        f_16=f32(self.data, bone_offset + 20),
-                        f_20=f32(self.data, bone_offset + 24),
-                        f_24=f32(self.data, bone_offset + 28),
-                        f_28=f32(self.data, bone_offset + 32),
-                        f_32=f32(self.data, bone_offset + 36),
-                        f_36=f32(self.data, bone_offset + 40),
-                        f_40=f32(self.data, bone_offset + 44),
-                        f_44=f32(self.data, bone_offset + 48),
-                    )
+        name_field, floats = SKELETON_BONE_FIELDS[version]
+        start = relative_to + i32(self.data, offset + 4)
+        colliders = []
+        for bone in range(start, start + i16(self.data, offset + 2) * 52, 52):
+            values = self._floats(bone + floats, 9)
+            colliders.append(
+                Collider(
+                    record=bone,
+                    bone_name=self._string_rel(bone, name_field),
+                    collision_filter=i32(self.data, bone),
+                    shape=i16(self.data, bone + 4),
+                    offset=values[0:3],
+                    rotation=values[3:6],
+                    size=values[6:9],
                 )
+            )
+        return colliders
+
+    def _floats(self, offset: int, count: int) -> tuple[float, ...]:
+        return tuple(f32(self.data, offset + index * 4) for index in range(count))
+
+    def _parse_part_sets(self, table_offset: int) -> list[PartSet]:
+        count = u16(self.data, 12)
+        part_sets = []
+        for index in range(count):
+            pointer = i32(self.data, table_offset + index * 4)
+            if not pointer:
+                continue
+            part_count = i32(self.data, pointer + 20)
+            if part_count != 10:
+                raise ValueError(
+                    f"Part count mismatch on PartSet {index}: expected 10, found {part_count}"
+                )
+            part_set = PartSet(id=index, record=pointer)
+            table = pointer + i32(self.data, pointer + 24)
+            for part_index, part_type in enumerate(PartType):
+                part_offset = i32(self.data, table + part_index * 4)
+                if part_offset:
+                    part_set.parts[part_type] = self._parse_part(pointer + part_offset, part_type)
+            part_sets.append(part_set)
+        return part_sets
+
+    def _parse_part(self, offset: int, part_type: PartType) -> Part:
+        data = self.data
+        physics_offset = offset + i32(data, offset + 76)
+        return Part(
+            record=offset,
+            part_type=part_type,
+            **self._fields(offset, PART_FIELDS),
+            physics_parts=[
+                PhysicsPart(record=physics, **self._fields(physics, PHYSICS_FIELDS))
+                for physics in range(
+                    physics_offset, physics_offset + u16(data, offset + 74) * 72, 72
+                )
+            ],
+        )
+
+    def _fields(self, base: int, fields: dict[str, tuple[str, int]]) -> dict:
+        values = {}
+        for name, (kind, field_offset) in fields.items():
+            if kind == "string":
+                values[name] = self._string_rel(base, field_offset)
+            elif kind == "code":
+                values[name] = self._chara_code(base + field_offset)
             else:
-                bone_name = self._read_cstring(i32(self.data, bone_offset + 48) + bone_offset)
-                bones.append(
-                    Bone(
-                        bone_name=bone_name,
-                        i_00=i32(self.data, bone_offset + 0),
-                        i_04=i32(self.data, bone_offset + 4),
-                        f_12=f32(self.data, bone_offset + 12),
-                        f_16=f32(self.data, bone_offset + 16),
-                        f_20=f32(self.data, bone_offset + 20),
-                        f_24=f32(self.data, bone_offset + 24),
-                        f_28=f32(self.data, bone_offset + 28),
-                        f_32=f32(self.data, bone_offset + 32),
-                        f_36=f32(self.data, bone_offset + 36),
-                        f_40=f32(self.data, bone_offset + 40),
-                        f_44=f32(self.data, bone_offset + 44),
-                    )
-                )
-            bone_offset += 52
+                values[name] = struct.unpack_from(kind, self.data, base + field_offset)[0]
+        return values
 
-        return SkeletonData(i_00=i_00, bones=bones)
+    def _chara_code(self, offset: int) -> str:
+        return self.data[offset : offset + 4].split(b"\0")[0].decode("ascii", errors="ignore")
 
-    def _read_version(self) -> Version:
-        signature = i16(self.data, 6)
-        if signature == 72:
-            return Version.XV1
-        if signature in (0, 76):
-            return Version.XV2
-        raise ValueError(f"Unknown BCS version flag: {signature}")
-
-    def _float_array(self, offset: int, count: int) -> list[float]:
-        return list(struct.unpack_from(f"<{count}f", self.data, offset))
-
-    def _int16_array(self, offset: int, count: int) -> list[int]:
-        return list(struct.unpack_from(f"<{count}h", self.data, offset))
-
-    def _read_cstring(self, offset: int, encoding: str = "utf-8") -> str:
+    def _string_rel(self, base: int, field: int) -> str:
+        relative_offset = i32(self.data, base + field)
+        if not relative_offset:
+            return ""
+        offset = base + relative_offset
         if offset <= 0 or offset >= len(self.data):
             return ""
-        end = offset
-        while end < len(self.data) and self.data[end] != 0:
-            end += 1
-        return self.data[offset:end].decode(encoding, errors="ignore")
-
-    def _read_fixed_string(self, offset: int, length: int, encoding: str = "utf-8") -> str:
-        if offset < 0 or offset >= len(self.data):
-            return ""
-        raw = self.data[offset : offset + length]
-        nul = raw.find(b"\x00")
-        if nul != -1:
-            raw = raw[:nul]
-        return raw.decode(encoding, errors="ignore")
-
-    def _string_rel(self, relative_offset: int, base: int) -> str:
-        if relative_offset == 0:
-            return ""
-        return self._read_cstring(base + relative_offset)
-
-
-__all__ = [
-    "BCSFile",
-    "Body",
-    "Bone",
-    "BoneScale",
-    "ColorSelector",
-    "Colors",
-    "CustomColor",
-    "Gender",
-    "Part",
-    "PartColor",
-    "PartFlags",
-    "PartSet",
-    "PartType",
-    "PartTypeFlags",
-    "PhysicsPart",
-    "Race",
-    "SkeletonData",
-    "Unk3",
-    "Version",
-    "read_bcs",
-    "read_bcs_bytes",
-]
+        return read_cstring(self.data, offset)
