@@ -2,13 +2,40 @@ import os
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, IntProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
-from ..ui import link_scd_armatures
+from ..utils import selected_paths
+from ..xv2.BCS import chara_file, main_esk
+from ..xv2.BCS.scene import find_game_file
 from ..xv2.EMD.exporter import export_selected
 from ..xv2.EMD.importer import import_emd
+from ..xv2.ESK import link_scd_armatures
+from ..xv2.ESK.rig import build_control_rig
+from ..xv2.props import (
+    CONTROL_RIG_IMPORT_PROPERTY,
+    GAME_VIEW_IMPORT_PROPERTY,
+    IMPORT_NORMALS_PROPERTY,
+    MERGE_BY_DISTANCE_PROPERTY,
+    MERGE_DISTANCE_PROPERTY,
+    REUSE_MATERIALS_PROPERTY,
+    TRIS_TO_QUADS_PROPERTY,
+    USE_CPK_LABEL,
+)
+
+
+# The game keeps the files of GOK_000_Bust.emd in data/chara/GOK. "" means not found.
+def _game_files(context, emd_path: str) -> dict[str, str]:
+    stem = Path(emd_path).stem
+    code = stem.split("_")[0].upper()
+    files = {
+        ext: find_game_file(context, emd_path, chara_file(code, stem, ext), True)
+        for ext in (".esk", ".emm", ".emb", ".dyt.emb")
+    }
+    # A part EMD has no ESK of its own. It uses the character skeleton.
+    files[".esk"] = files[".esk"] or find_game_file(context, emd_path, main_esk(code), True)
+    return files
 
 
 class IMPORT_OT_emd(Operator, ImportHelper):
@@ -25,54 +52,19 @@ class IMPORT_OT_emd(Operator, ImportHelper):
         name="Auto-detect ESK",
         default=True,
     )
-    import_custom_normals: BoolProperty(  # type: ignore
-        name="Import custom split normals",
-        description=("Use normals stored in the EMD file."),
+    import_custom_normals: IMPORT_NORMALS_PROPERTY  # type: ignore
+    tris_to_quads: TRIS_TO_QUADS_PROPERTY  # type: ignore
+    auto_merge_by_distance: MERGE_BY_DISTANCE_PROPERTY  # type: ignore
+    merge_distance: MERGE_DISTANCE_PROPERTY  # type: ignore
+    reuse_materials: REUSE_MATERIALS_PROPERTY  # type: ignore
+    use_cpk: BoolProperty(  # type: ignore
+        name=USE_CPK_LABEL,
+        description="Read the ESK, EMM, EMB and DYT from the game CPK files when they are not "
+        "next to the EMD",
         default=True,
     )
-    import_tangents: BoolProperty(  # type: ignore
-        name="Import tangents (if present)",
-        default=False,
-    )
-    tris_to_quads: BoolProperty(  # type: ignore
-        name="Convert tris to quads",
-        default=False,
-    )
-    auto_merge_by_distance: BoolProperty(  # type: ignore
-        name="Auto Merge by Distance",
-        description="Merge nearby vertices after import",
-        default=True,
-    )
-    merge_distance: FloatProperty(  # type: ignore
-        name="Merge Distance",
-        description="Distance threshold used by Auto Merge by Distance",
-        default=0.0001,
-        min=0.0,
-        soft_max=0.01,
-        precision=4,
-        subtype="DISTANCE",
-        unit="LENGTH",
-    )
-    split_into_submeshes: BoolProperty(  # type: ignore
-        name="Split into submeshes",
-        default=False,
-    )
-    reuse_materials: BoolProperty(  # type: ignore
-        name="Reuse Materials",
-        description="Reuse existing materials by name when the shader template matches",
-        default=True,
-    )
-    preserve_structure: BoolProperty(  # type: ignore
-        name="Preserve EMD hierarchy (empties)",
-        default=False,
-    )
-    preserve_bone_axes: BoolProperty(  # type: ignore
-        name="Preserve Bone Axes",
-        description=(
-            "Build armature bones from source local axes. Helps mirrored chains keep matching"
-        ),
-        default=False,
-    )
+    control_rig: CONTROL_RIG_IMPORT_PROPERTY  # type: ignore
+    game_view: GAME_VIEW_IMPORT_PROPERTY  # type: ignore
     ignore_lod_files: BoolProperty(  # type: ignore
         name="Ignore LOD Files",
         description="Skip EMD files whose name contains _LOD, such as _LOD01",
@@ -84,23 +76,17 @@ class IMPORT_OT_emd(Operator, ImportHelper):
         default=0,
         min=0,
     )
-    esk_path: StringProperty(  # type: ignore
-        name="ESK File",
-        subtype="FILE_PATH",
-    )
 
     def draw(self, context):
         layout = self.layout
-        # layout.prop(self, "split_into_submeshes")
-        # if self.split_into_submeshes:
-        #     layout.prop(self, "preserve_structure")
         layout.prop(self, "auto_detect_esk")
         layout.prop(self, "import_custom_normals")
-        layout.prop(self, "import_tangents")
         layout.prop(self, "dyt_entry_index")
         layout.prop(self, "tris_to_quads")
         layout.prop(self, "auto_merge_by_distance")
-        layout.prop(self, "preserve_bone_axes")
+        layout.prop(self, "control_rig")
+        layout.prop(self, "game_view")
+        layout.prop(self, "use_cpk")
         layout.prop(self, "ignore_lod_files")
         layout.prop(self, "reuse_materials")
         if self.auto_merge_by_distance:
@@ -109,25 +95,10 @@ class IMPORT_OT_emd(Operator, ImportHelper):
             layout.label(text="Tip: select an .esk in the file browser.")
 
     def execute(self, context):
-        paths: list[str] = []
-        if self.files:
-            for file_entry in self.files:
-                paths.append(os.path.join(self.directory, file_entry.name))
-        else:
-            paths.append(self.filepath)
-
-        esk_path = "" if self.auto_detect_esk else self.esk_path
-        filtered_paths: list[str] = []
-        selected_esk: str | None = None
-        for path in paths:
-            if os.path.splitext(path)[1].lower() == ".esk":
-                if selected_esk is None:
-                    selected_esk = path
-                continue
-            filtered_paths.append(path)
-        paths = filtered_paths
-        if not self.auto_detect_esk and not esk_path and selected_esk:
-            esk_path = selected_esk
+        all_paths = selected_paths(self)
+        esk_paths = [path for path in all_paths if path.lower().endswith(".esk")]
+        paths = [path for path in all_paths if not path.lower().endswith(".esk")]
+        esk_path = "" if self.auto_detect_esk else next(iter(esk_paths), "")
         if not paths:
             self.report({"ERROR"}, "Select one or more .emd files to import.")
             return {"CANCELLED"}
@@ -135,12 +106,9 @@ class IMPORT_OT_emd(Operator, ImportHelper):
         def is_scd_path(p: str) -> bool:
             return "_scd" in Path(p).stem.lower()
 
-        def is_lod_path(p: str) -> bool:
-            return "_lod" in Path(p).stem.lower()
-
         if self.ignore_lod_files:
             before_count = len(paths)
-            paths = [path for path in paths if not is_lod_path(path)]
+            paths = [path for path in paths if "_lod" not in Path(path).stem.lower()]
             skipped_count = before_count - len(paths)
             if skipped_count:
                 self.report({"INFO"}, f"Skipped {skipped_count} LOD EMD file(s).")
@@ -149,29 +117,31 @@ class IMPORT_OT_emd(Operator, ImportHelper):
             self.report({"ERROR"}, "No non-LOD .emd files selected to import.")
             return {"CANCELLED"}
 
-        # Import non-SCD first to get the main armature, then SCD files.
-        paths_sorted = sorted(paths, key=lambda p: 1 if is_scd_path(p) else 0)
+        # Import the non-SCD files first to get the main armature. Then import the SCD files.
+        paths_sorted = sorted(paths, key=is_scd_path)
 
         main_arm_obj = None
         for path in paths_sorted:
             scd_file = is_scd_path(path)
             shared = None if scd_file else main_arm_obj
 
+            game_files = _game_files(context, path) if self.use_cpk else {}
+            # An SCD part has its own physics skeleton, so it never uses the selected ESK.
             arm_obj, _ = import_emd(
                 path,
-                esk_path,
+                ("" if scd_file else esk_path) or game_files.get(".esk", ""),
                 self.import_custom_normals,
-                self.import_tangents,
                 self.auto_merge_by_distance,
                 self.merge_distance,
                 self.tris_to_quads,
-                self.split_into_submeshes,
+                split_submeshes=False,
                 shared_armature=shared,
                 return_armature=True,
-                preserve_structure=self.preserve_structure,
-                preserve_bone_axes=self.preserve_bone_axes,
                 dyt_entry_index=self.dyt_entry_index,
                 reuse_materials=self.reuse_materials,
+                emm_override=game_files.get(".emm", ""),
+                emb_override=game_files.get(".emb", ""),
+                dyt_override=game_files.get(".dyt.emb", ""),
                 warn=lambda msg: self.report({"WARNING"}, msg),
             )
 
@@ -181,12 +151,11 @@ class IMPORT_OT_emd(Operator, ImportHelper):
             if scd_file and main_arm_obj is not None and arm_obj is not None:
                 link_scd_armatures(arm_obj, main_arm_obj)
 
+        if main_arm_obj is not None:
+            if self.control_rig:
+                build_control_rig(main_arm_obj)
+            main_arm_obj.xv2_armature.game_view = self.game_view
         return {"FINISHED"}
-
-
-# ---------------------------------------------------------------------------
-# NSK Import (.NSK container)
-# ---------------------------------------------------------------------------
 
 
 class EXPORT_OT_emd(Operator, ExportHelper):
@@ -199,7 +168,7 @@ class EXPORT_OT_emd(Operator, ExportHelper):
     def execute(self, context):
         output_dir = os.path.dirname(self.filepath) if self.filepath else ""
         if not output_dir:
-            self.report({"ERROR"}, "Please choose an output directory or file path.")
+            self.report({"ERROR"}, "Choose an output file path.")
             return {"CANCELLED"}
         if not os.path.isdir(output_dir):
             self.report({"ERROR"}, f"Directory does not exist: {output_dir}")
@@ -208,11 +177,7 @@ class EXPORT_OT_emd(Operator, ExportHelper):
         written = export_selected(context, output_dir)
         if not written:
             self.report(
-                {"WARNING"},
-                (
-                    "No meshes were exported (make sure meshes are selected and "
-                    "parented to an armature)."
-                ),
+                {"WARNING"}, "No meshes exported. Select meshes that are parented to an armature."
             )
             return {"CANCELLED"}
 

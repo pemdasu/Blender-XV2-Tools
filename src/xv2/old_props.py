@@ -1,17 +1,14 @@
-"""Copy custom properties from .blend files saved by add-on 1.2.1 and older into the typed
-properties, then delete the old keys.
-
-This module exists so that old scenes still export the same values. If you append or link
-data from an old file later, the next file load moves it. Delete this module when files saved
-with 1.2.1 or older no longer need to load.
-"""
-
 import json
+import math
 
 import bpy
 from bpy.app.handlers import persistent
 
-from .EMD.material_sync import sync_paused
+from ..utils.blender_compat import ensure_action_fcurve, find_action_fcurve
+from .consts import CAMERA_FOV_AT_SCALE_1
+from .EAN.names import CAMERA_NODE_PREFIX, camera_action_base, camera_action_names
+from .EMD.material_sync import set_sampler_item, sync_paused
+from .FMP.FMP import MOTION_TYPES
 from .props import to_s32
 
 ARMATURE_KEYS = {
@@ -38,7 +35,7 @@ ARMATURE_KEYS = {
 MAP_KEYS = {
     "fmp_source_path": ("source_path", str),
     "fmp_version": ("version", to_s32),
-    "fmp_i08": ("i_08", to_s32),
+    "fmp_i08": ("map_flags", to_s32),
     "fmp_i12": ("i_12", to_s32),
     "fmp_object_index": ("object_index", int),
     "fmp_object_name": ("object_name", str),
@@ -52,11 +49,8 @@ MAP_KEYS = {
     "fmp_entity_i04": ("entity_i04", to_s32),
     "fmp_visual_name": ("visual_name", str),
     "fmp_visual_i04": ("visual_i04", to_s32),
-    "fmp_visual_i24": ("visual_i24", to_s32),
-    "fmp_visual_i28": ("visual_i28", to_s32),
-    "fmp_visual_i36": ("visual_i36", to_s32),
-    "fmp_visual_f40": ("visual_f40", float),
-    "fmp_visual_f44": ("visual_f44", float),
+    "fmp_visual_f40": ("animation_update_rate", float),
+    "fmp_visual_f44": ("material_animation_update_rate", float),
     "fmp_emb_file": ("emb_file", str),
     "fmp_ema_file": ("ema_file", str),
     "fmp_lod_index": ("lod_index", int),
@@ -67,9 +61,8 @@ MAP_KEYS = {
     "fmp_collider_i20": ("collider_i20", int),
     "fmp_collider_i22": ("collider_i22", int),
     "fmp_collider_f24": ("collider_f24", float),
-    "fmp_collider_f28": ("collider_f28", float),
+    "fmp_collider_f28": ("breakable_state_delay", float),
     "fmp_collider_action_offset": ("action_offset", to_s32),
-    "fmp_collision_type": ("collision_type", int),
 }
 
 MAP_ROLE_KEYS = (
@@ -80,20 +73,11 @@ MAP_ROLE_KEYS = (
     ("fmp_collision_mesh", "COLLISION_MESH"),
 )
 
-SUBPART_INT_FIELDS = ("i_00", "i_02", "i_04", "i_06", "i_08")
-SUBPART_FLOAT_FIELDS = (
-    "mass",
-    "f_16",
-    "f_20",
-    "f_24",
-    "f_28",
-    "f_32",
-    "f_36",
-    "f_40",
-    "f_44",
-    "f_48",
-    "f_52",
-)
+SUBPART_VECTOR_FIELDS = {
+    "initial_linear_velocity": ("f_16", "f_20", "f_24"),
+    "initial_angular_velocity": ("f_28", "f_32", "f_36"),
+    "center_of_mass": ("f_40", "f_44", "f_48"),
+}
 
 IMAGE_KEYS = {
     "emb_source": ("emb_path", str),
@@ -109,13 +93,13 @@ MATERIAL_KEYS = {
     "_xv2_shader_template_name": ("shader_template", str),
 }
 
-# Old keys that nothing reads any more.
 UNUSED_KEYS = (
     "ema_source_path",
     "emo_source_path",
     "emb_source_norm",
     "emd_bone_palette",
     "emd_texture_sampler_defs",
+    "fmp_collision_type",
     "fmp_collision_type_original",
     "nsk_placeholder_profile",
     "nsk_source_shader_name",
@@ -180,15 +164,25 @@ def _move_armature(obj: bpy.types.Object) -> None:
     )
 
 
+def _to_s16(value: int) -> int:
+    value &= 0xFFFF
+    return value - 0x10000 if value >= 0x8000 else value
+
+
 def _move_subpart(obj: bpy.types.Object, prefix: str, subpart) -> None:
     if f"{prefix}_i_00" not in obj:
         return
     subpart.enabled = True
-    for field in SUBPART_INT_FIELDS:
-        setattr(subpart, field, int(_take(obj, f"{prefix}_{field}", 0)))
-    for field in SUBPART_FLOAT_FIELDS:
-        setattr(subpart, field, float(_take(obj, f"{prefix}_{field}", 0.0)))
-    subpart.width = [float(_take(obj, f"{prefix}_width_{axis}", 0.0)) for axis in "xyz"]
+    subpart.physics_material_index = _to_s16(int(_take(obj, f"{prefix}_i_00", 0)))
+    subpart.motion_preset_index = _to_s16(int(_take(obj, f"{prefix}_i_02", 0)))
+    subpart.i_04 = int(_take(obj, f"{prefix}_i_04", 0))
+    subpart.motion_type = MOTION_TYPES[int(_take(obj, f"{prefix}_i_06", 0))]
+    subpart.collision_layer = int(_take(obj, f"{prefix}_i_08", 0))
+    subpart.mass = float(_take(obj, f"{prefix}_mass", 0.0))
+    subpart.volume = float(_take(obj, f"{prefix}_f_52", 0.0))
+    for field, old_fields in SUBPART_VECTOR_FIELDS.items():
+        setattr(subpart, field, [float(_take(obj, f"{prefix}_{old}", 0.0)) for old in old_fields])
+    subpart.inertia = [float(_take(obj, f"{prefix}_width_{axis}", 0.0)) for axis in "xyz"]
     subpart.quaternion = [
         float(_take(obj, f"{prefix}_quat_{axis}", 1.0 if axis == "w" else 0.0)) for axis in "xyzw"
     ]
@@ -200,8 +194,6 @@ def _move_map(obj: bpy.types.Object) -> None:
     if role is None:
         return
     props.role = role
-    if any(f"fmp_i96_{index}" in obj for index in range(4)):
-        props.i_96 = [to_s32(_take(obj, f"fmp_i96_{index}", 0)) for index in range(4)]
     props.has_visual = "fmp_visual_name" in obj
     _copy_keys(obj, props, MAP_KEYS)
 
@@ -219,8 +211,8 @@ def _move_map(obj: bpy.types.Object) -> None:
             item = props.havok_params.add()
             item.param1 = int(param["param1"])
             item.param2 = int(param["param2"])
-    _move_subpart(obj, "fmp_collider_subpart1", props.subpart1)
-    _move_subpart(obj, "fmp_collider_subpart2", props.subpart2)
+    _move_subpart(obj, "fmp_collider_subpart1", props.physics_descriptor)
+    _move_subpart(obj, "fmp_collider_subpart2", props.breakable_state_descriptor)
 
 
 def _move_object_samplers(obj: bpy.types.Object) -> None:
@@ -232,15 +224,7 @@ def _move_object_samplers(obj: bpy.types.Object) -> None:
         if mat is None or len(mat.emd_texture_samplers):
             continue
         for old in old_samplers:
-            item = mat.emd_texture_samplers.add()
-            item.flag0 = int(old.get("flag0", 0))
-            item.texture_index = int(old.get("texture_index", 0))
-            item.address_mode_u = str(int(old.get("address_mode_u", 0)))
-            item.address_mode_v = str(int(old.get("address_mode_v", 0)))
-            item.filtering_min = str(int(old.get("filtering_min", 2)))
-            item.filtering_mag = str(int(old.get("filtering_mag", 2)))
-            item.scale_u = float(old.get("scale_u", 1.0))
-            item.scale_v = float(old.get("scale_v", 1.0))
+            set_sampler_item(mat.emd_texture_samplers.add(), old)
 
 
 def _move_mesh(obj: bpy.types.Object) -> None:
@@ -273,10 +257,76 @@ def _move_material(mat: bpy.types.Material) -> None:
             item.value = str(mat.get(f"emm_param_{name}", old["value"]))
 
 
+def _uses_old_fov_driver(cam_obj: bpy.types.Object) -> bool:
+    anim_data = cam_obj.data.animation_data
+    drivers = anim_data.drivers if anim_data else ()
+    return any(
+        target.data_path == "xv2_fov"
+        for fcurve in drivers
+        for variable in fcurve.driver.variables
+        for target in variable.targets
+    )
+
+
+def _copy_curve(source, action, owner, data_path: str, indices, convert) -> None:
+    # A layered action takes new F-curves only for the data-block that it is assigned to.
+    anim_data = owner.animation_data or owner.animation_data_create()
+    old_action = anim_data.action
+    anim_data.action = action
+    for index in indices:
+        fcurve = ensure_action_fcurve(action, owner, data_path, index)
+        for point in source.keyframe_points:
+            frame, value = point.co
+            new_point = fcurve.keyframe_points.insert(frame, convert(value))
+            new_point.interpolation = point.interpolation
+    anim_data.action = old_action
+
+
+def _move_camera_rig(cam_obj: bpy.types.Object) -> None:
+    # Old rigs drove the lens and the target roll from camera properties keyed in a third
+    # Node_<name>_data action. Now the camera scale sets the FOV and the target rotation rolls.
+    from .EAN.importer import add_fov_driver, track_target
+
+    target = track_target(cam_obj)
+    cam_data = cam_obj.data
+    fov_scale = float(_take(cam_data, "xv2_fov", CAMERA_FOV_AT_SCALE_1)) / CAMERA_FOV_AT_SCALE_1
+    cam_obj.scale = (fov_scale, fov_scale, fov_scale)
+    roll = math.radians(float(_take(cam_data, "xv2_roll", 0.0)))
+    add_fov_driver(cam_obj)
+    if target is not None:
+        target.driver_remove("rotation_euler", 1)
+        target.rotation_euler[1] = roll
+    if cam_data.animation_data:
+        cam_data.animation_data.action = None
+
+    node_actions = [
+        action
+        for action in bpy.data.actions
+        if action.name.startswith(CAMERA_NODE_PREFIX) and not action.name.endswith("_data")
+    ]
+    for node_action in node_actions:
+        data_action = bpy.data.actions.get(f"{node_action.name}_data")
+        if data_action is None:
+            continue
+        _node_name, target_name = camera_action_names(camera_action_base(node_action.name))
+        target_action = bpy.data.actions.get(target_name)
+        fov = find_action_fcurve(data_action, "xv2_fov")
+        if fov is not None:
+            _copy_curve(
+                fov, node_action, cam_obj, "scale", range(3), lambda v: v / CAMERA_FOV_AT_SCALE_1
+            )
+        roll_curve = find_action_fcurve(data_action, "xv2_roll")
+        if roll_curve is not None and target is not None and target_action is not None:
+            _copy_curve(roll_curve, target_action, target, "rotation_euler", (1,), math.radians)
+        bpy.data.actions.remove(data_action)
+
+
 def move_old_props() -> None:
     with sync_paused():
         # Most IDs have no custom properties, so skip them before the key checks.
         for obj in bpy.data.objects:
+            if obj.type == "CAMERA" and _uses_old_fov_driver(obj):
+                _move_camera_rig(obj)
             if obj.type == "ARMATURE" and (obj.keys() or obj.data.keys()):
                 _move_armature(obj)
             if not obj.keys():

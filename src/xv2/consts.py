@@ -3,6 +3,8 @@ import re
 import mathutils
 
 SCD_LINK_CONSTRAINT_NAME = "SCD_Link"
+# In degrees. It grows with the camera scale.
+CAMERA_FOV_AT_SCALE_1 = 40.0
 
 DDSD_LINEARSIZE = 0x80000
 DDSD_CAPS = 0x1
@@ -14,7 +16,6 @@ EMA_SIGNATURE = 1095583011
 EMA_TYPE_OBJ = 3
 EMA_ANIM_TYPE_OBJ = 0
 EMA_FLOAT16 = 1
-EMA_FLOAT32 = 2
 EMA_TYPE_MAT = 8
 EMA_ANIM_TYPE_MAT = 3
 # Game mat.ema files store plain 32-bit floats as value type 0.
@@ -29,6 +30,7 @@ EMA_DEFAULT_POSITION = (0.0, 0.0, 0.0, 1.0)
 EMA_DEFAULT_ROTATION_EULER = (0.0, 0.0, 0.0, 1.0)
 EMA_DEFAULT_SCALE = (1.0, 1.0, 1.0, 1.0)
 
+EAN_SIGNATURE = 1312900387
 EMB_SIGNATURE = 1112360227
 EMD_SIGNATURE = 1145914659
 EMG_SIGNATURE = 1196246307
@@ -36,6 +38,7 @@ EMM_SIGNATURE = 1296909603
 EMO_SIGNATURE = 1330464035
 ESK_SIGNATURE = 1263748387
 FMP_SIGNATURE = 1347241507
+ENDIAN_MARKER = 0xFFFE
 
 VERTEX_POSITION = 0x1
 VERTEX_NORMAL = 0x2
@@ -46,12 +49,10 @@ VERTEX_TANGENT = 0x80
 VERTEX_BLENDWEIGHT = 0x200
 VERTEX_COMPRESSED = 0x8000
 
-EMD_DEFAULT_VERSION = 0x92C0
+XV2_VERSION = 0x92C0
 MAX_BONES_PER_TRIANGLE_GROUP = 24
 AUTO_SMOOTH_ANGLE_DEGREES = 30.0
 
-ESK_MAGIC = b"#ESK"
-EMD_MAGIC = b"#EMD"
 NSK_EMD_OFFSET_ADDRESS = 20
 
 FMP_OBJECT_NAME_RE = re.compile(r"^(?P<base>.+)_object(?:_(?P<instance>\d{3}))?(?:\.\d{3})?$")
@@ -60,6 +61,12 @@ FMP_ENTITY_NAME_RE = re.compile(
     r"(?:_(?P<instance_idx>\d{3}))?(?:\.\d{3})?$"
 )
 BLENDER_DUPLICATE_SUFFIX_RE = re.compile(r"^(?P<base>.+)\.\d{3}$")
+
+
+def strip_blender_duplicate_suffix(name: str) -> str:
+    match = BLENDER_DUPLICATE_SUFFIX_RE.match(name)
+    return name if match is None else match.group("base")
+
 
 AXIS_XV2_TO_BLENDER = mathutils.Matrix(
     (

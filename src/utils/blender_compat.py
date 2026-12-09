@@ -1,23 +1,29 @@
-import contextlib
-
-import bmesh
 import bpy
 
 from .blender_warnings import warn_on_error
-from .consts import MAX_BLENDER_VERSION_EXCLUSIVE, MIN_BLENDER_VERSION
 
 
-def check_blender_version() -> None:
+def _version_text(version) -> str:
+    return ".".join(str(part) for part in version)
+
+
+def check_blender_version(min_version: tuple[int, int, int]) -> None:
     version = bpy.app.version
-    if MIN_BLENDER_VERSION <= version < MAX_BLENDER_VERSION_EXCLUSIVE:
+    if version >= min_version:
         return
 
-    supported = "4.0.0 through 5.1.1"
-    current = ".".join(str(part) for part in version)
     raise RuntimeError(
-        f"Blender XV2 Tools supports Blender {supported}. "
-        f"You are running Blender {current}. Install Blender 4.0 or newer, up to Blender 5.1.1."
+        f"Blender XV2 Tools needs Blender {_version_text(min_version)} or newer. "
+        f"You are running Blender {_version_text(version)}."
     )
+
+
+# UILayout.panel exists from Blender 4.1. Older versions draw the section always open.
+def layout_panel(layout, idname: str):
+    if "panel" in bpy.types.UILayout.bl_rna.functions:
+        return layout.panel(idname, default_closed=True)
+    box = layout.box()
+    return box.row(), box
 
 
 def iter_action_fcurves(action):
@@ -29,10 +35,10 @@ def iter_action_fcurves(action):
         yield from fcurves
         return
 
-    for layer in getattr(action, "layers", ()):
-        for strip in getattr(layer, "strips", ()):
-            for channelbag in getattr(strip, "channelbags", ()):
-                yield from getattr(channelbag, "fcurves", ())
+    for layer in action.layers:
+        for strip in layer.strips:
+            for channelbag in strip.channelbags:
+                yield from channelbag.fcurves
 
 
 def find_action_fcurve(action, data_path: str, index: int = 0):
@@ -67,7 +73,6 @@ def calc_split_normals(mesh: bpy.types.Mesh) -> None:
         with warn_on_error(
             "Could not calculate split normals",
             RuntimeError,
-            AttributeError,
         ):
             calc_normals_split()
 
@@ -78,28 +83,17 @@ def set_custom_split_normals(mesh: bpy.types.Mesh, loop_normals) -> bool:
         with warn_on_error(
             "Could not create custom split normals",
             RuntimeError,
-            AttributeError,
         ):
             create_normals_split()
 
-    set_normals = getattr(mesh, "normals_split_custom_set", None)
-    if set_normals is None:
-        return False
-
     try:
-        set_normals(loop_normals)
+        mesh.normals_split_custom_set(loop_normals)
     except RuntimeError:
         clear_custom_split_normals(mesh)
         return False
 
-    validate = getattr(mesh, "validate", None)
-    if validate is not None:
-        with warn_on_error(
-            "Could not validate custom split normals",
-            RuntimeError,
-            AttributeError,
-        ):
-            validate(clean_customdata=False)
+    with warn_on_error("Could not validate custom split normals", RuntimeError):
+        mesh.validate(clean_customdata=False)
     return True
 
 
@@ -109,64 +103,5 @@ def clear_custom_split_normals(mesh: bpy.types.Mesh) -> None:
         with warn_on_error(
             "Could not clear custom split normals",
             RuntimeError,
-            AttributeError,
         ):
             free_normals_split()
-
-
-def _run_mesh_operator(name: str, *kwargs_options: dict) -> bool:
-    op = getattr(bpy.ops.mesh, name, None)
-    if op is not None:
-        for kwargs in kwargs_options:
-            with contextlib.suppress(AttributeError, TypeError, RuntimeError):
-                op(**kwargs)
-                return True
-    return False
-
-
-def _merge_selected_by_distance_bmesh(threshold: float) -> None:
-    obj = bpy.context.object
-    if obj is None or obj.type != "MESH":
-        raise RuntimeError("Merge by distance needs an active mesh object.")
-
-    mesh = obj.data
-    if bpy.context.mode == "EDIT_MESH":
-        edit_mesh = bmesh.from_edit_mesh(mesh)
-        bmesh.ops.remove_doubles(edit_mesh, verts=edit_mesh.verts, dist=threshold)
-        bmesh.update_edit_mesh(mesh)
-        return
-
-    mesh_bmesh = bmesh.new()
-    try:
-        mesh_bmesh.from_mesh(mesh)
-        bmesh.ops.remove_doubles(mesh_bmesh, verts=mesh_bmesh.verts, dist=threshold)
-        mesh_bmesh.to_mesh(mesh)
-        mesh.update()
-    finally:
-        mesh_bmesh.free()
-
-
-def merge_selected_by_distance(threshold: float, use_sharp_edge_from_normals: bool = False) -> None:
-    kwargs_with_normals = {
-        "threshold": threshold,
-        "use_sharp_edge_from_normals": use_sharp_edge_from_normals,
-    }
-    if _run_mesh_operator(
-        "merge_by_distance",
-        kwargs_with_normals,
-        {"threshold": threshold},
-        {"distance": threshold, "use_sharp_edge_from_normals": use_sharp_edge_from_normals},
-        {"distance": threshold},
-    ):
-        return
-
-    if _run_mesh_operator(
-        "remove_doubles",
-        kwargs_with_normals,
-        {"threshold": threshold},
-        {"distance": threshold, "use_sharp_edge_from_normals": use_sharp_edge_from_normals},
-        {"distance": threshold},
-    ):
-        return
-
-    _merge_selected_by_distance_bmesh(threshold)

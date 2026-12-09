@@ -1,42 +1,50 @@
 import bpy
-from bpy.props import EnumProperty, StringProperty
+from bpy.props import EnumProperty, FloatProperty, StringProperty
 from mathutils import Matrix
 
-from ..utils.blender_compat import ensure_action_fcurve, find_action_fcurve
+from ..utils import is_armature, new_empty, parent_keep_world
+from ..xv2.consts import CAMERA_FOV_AT_SCALE_1
+from ..xv2.EAN.importer import track_target
+from ..xv2.EAN.names import (
+    CAMERA_TARGET_NAME,
+    DEFAULT_CAMERA_ACTION,
+    camera_action_base,
+    camera_action_names,
+    is_camera_target,
+)
+from ..xv2.props import armature_poll
+from .panels import XV2PanelBase
 
 
 def _find_camera_object(context):
     if context.object and context.object.type == "CAMERA":
         return context.object
-    if context.camera:
-        for obj in bpy.data.objects:
-            if obj.type == "CAMERA" and obj.data == context.camera:
-                return obj
-    return None
+    return next(
+        (obj for obj in bpy.data.objects if context.camera and obj.data == context.camera), None
+    )
+
+
+def _find_camera_target(context):
+    return next((obj for obj in context.collection.objects if is_camera_target(obj)), None)
 
 
 def _ean_anim_items(self, context):
-    items = []
-    seen = set()
-    for action in bpy.data.actions:
-        name = action.name
-        if not name.startswith("Node_") or name.endswith("_data"):
-            continue
-        base = name[len("Node_") :]
-        if base in seen:
-            continue
-        seen.add(base)
-        items.append((base, base, ""))
-    if not items:
-        items.append(("NONE", "None", "No EAN actions found"))
-    return items
+    bases = dict.fromkeys(
+        base for base in map(camera_action_base, bpy.data.actions.keys()) if base is not None
+    )
+    return [(base, base, "") for base in bases] or [("NONE", "None", "No EAN actions found")]
 
 
 def _bone_items(self, context):
     arm = getattr(self, "link_armature", None)
-    if arm is None or arm.type != "ARMATURE" or not arm.data:
+    if not is_armature(arm):
         return [("NONE", "None", "No armature")]
     return [(bone.name, bone.name, "") for bone in arm.data.bones]
+
+
+def _set_action(obj, action) -> None:
+    obj.animation_data_create()
+    obj.animation_data.action = action
 
 
 def _apply_selected_animation(self, context):
@@ -46,47 +54,45 @@ def _apply_selected_animation(self, context):
     base = self.xv2_cam_anim
     if base == "NONE":
         return
-    node_action = bpy.data.actions.get(f"Node_{base}")
-    target_action = bpy.data.actions.get(f"Target_{base}")
-    data_action = bpy.data.actions.get(f"Node_{base}_data")
+    node_name, target_name = camera_action_names(base)
+    node_action = bpy.data.actions.get(node_name)
+    target_action = bpy.data.actions.get(target_name)
 
-    cam_obj.animation_data_create()
     if node_action:
-        cam_obj.animation_data.action = node_action
-    if data_action:
-        cam_obj.data.animation_data_create()
-        cam_obj.data.animation_data.action = data_action
-        frame = context.scene.frame_current
-        for name in ("xv2_fov", "xv2_roll"):
-            fc = find_action_fcurve(data_action, name)
-            if fc is None:
-                continue
-            value = fc.evaluate(frame)
-            setattr(cam_obj.data, name, value)
+        _set_action(cam_obj, node_action)
 
-    if target_action:
-        for obj in context.collection.objects:
-            if obj.type == "EMPTY" and obj.name.lower().startswith("cameratarget"):
-                obj.animation_data_create()
-                obj.animation_data.action = target_action
-                break
+    target_obj = _find_camera_target(context)
+    if target_action and target_obj is not None:
+        _set_action(target_obj, target_action)
 
 
 def _current_base_from_actions(context) -> str | None:
     cam_obj = _find_camera_object(context)
     if cam_obj and cam_obj.animation_data and cam_obj.animation_data.action:
-        name = cam_obj.animation_data.action.name
-        if name.startswith("Node_") and not name.endswith("_data"):
-            return name[len("Node_") :]
+        return camera_action_base(cam_obj.animation_data.action.name)
     return None
 
 
-def _check_parent(obj: bpy.types.Object, parent: bpy.types.Object) -> None:
-    if obj.parent is parent:
-        return
-    mw = obj.matrix_world.copy()
-    obj.parent = parent
-    obj.matrix_world = mw
+def _get_camera_fov(self) -> float:
+    return CAMERA_FOV_AT_SCALE_1 * self.scale[0]
+
+
+def _set_camera_fov(self, value: float) -> None:
+    fov_scale = value / CAMERA_FOV_AT_SCALE_1
+    self.scale = (fov_scale, fov_scale, fov_scale)
+
+
+# Blender cannot key a get/set property. So this changes the camera scale, and the scale gets the
+# keys.
+CAMERA_FOV_PROPERTY = FloatProperty(
+    name="FOV",
+    description="Vertical field of view in degrees. Changes the camera scale",
+    min=1.0,
+    max=179.0,
+    get=_get_camera_fov,
+    set=_set_camera_fov,
+    options=set(),
+)
 
 
 def _find_or_create_rig(cam_obj: bpy.types.Object, target: bpy.types.Object) -> bpy.types.Object:
@@ -94,13 +100,7 @@ def _find_or_create_rig(cam_obj: bpy.types.Object, target: bpy.types.Object) -> 
         return cam_obj.parent
     if target.parent and target.parent.type == "EMPTY":
         return target.parent
-    rig = bpy.data.objects.new("CameraRig", None)
-    rig.empty_display_type = "PLAIN_AXES"
-    rig.empty_display_size = 0.25
-    bpy.context.collection.objects.link(rig)
-    _check_parent(cam_obj, rig)
-    _check_parent(target, rig)
-    return rig
+    return new_empty(bpy.context.collection, "CameraRig", 0.25)
 
 
 class XV2_OT_cam_link_bone(bpy.types.Operator):
@@ -114,30 +114,22 @@ class XV2_OT_cam_link_bone(bpy.types.Operator):
 
     def execute(self, context):
         cam_obj = _find_camera_object(context)
-        if cam_obj is None:
-            self.report({"ERROR"}, "No camera selected")
-            return {"CANCELLED"}
-
         props = context.scene.xv2_cam_props
         arm_obj = props.link_armature
         bone_name = props.link_bone
 
-        if arm_obj is None or arm_obj.type != "ARMATURE" or bone_name in (None, "", "NONE"):
+        if not is_armature(arm_obj) or bone_name in ("", "NONE"):
             self.report({"ERROR"}, "Select an armature and bone")
             return {"CANCELLED"}
 
-        target_obj = None
-        for obj in context.collection.objects:
-            if obj.type == "EMPTY" and obj.name.lower().startswith("cameratarget"):
-                target_obj = obj
-                break
+        target_obj = _find_camera_target(context)
         if target_obj is None:
-            self.report({"ERROR"}, "CameraTarget not found in this collection")
+            self.report({"ERROR"}, f"{CAMERA_TARGET_NAME} not found in this collection")
             return {"CANCELLED"}
 
         rig = _find_or_create_rig(cam_obj, target_obj)
-        _check_parent(cam_obj, rig)
-        _check_parent(target_obj, rig)
+        parent_keep_world(cam_obj, rig)
+        parent_keep_world(target_obj, rig)
 
         constraint = rig.constraints.get("XV2_BoneLink")
         if constraint and constraint.type != "CHILD_OF":
@@ -150,19 +142,10 @@ class XV2_OT_cam_link_bone(bpy.types.Operator):
         constraint.subtarget = bone_name
         constraint.inverse_matrix = Matrix.Identity(4)
 
-        for attr in (
-            "use_rotation_x",
-            "use_rotation_y",
-            "use_rotation_z",
-            "use_scale_x",
-            "use_scale_y",
-            "use_scale_z",
-        ):
-            if hasattr(constraint, attr):
-                setattr(constraint, attr, False)
-        for attr in ("use_location_x", "use_location_y", "use_location_z"):
-            if hasattr(constraint, attr):
-                setattr(constraint, attr, True)
+        for axis in "xyz":
+            setattr(constraint, f"use_rotation_{axis}", False)
+            setattr(constraint, f"use_scale_{axis}", False)
+            setattr(constraint, f"use_location_{axis}", True)
 
         self.report({"INFO"}, f"Linked camera rig to {arm_obj.name}:{bone_name}")
         return {"FINISHED"}
@@ -178,18 +161,17 @@ class CameraEANProperties(bpy.types.PropertyGroup):
     xv2_cam_new_name: StringProperty(
         name="New Action Name",
         description="Base name for new Node/Target camera actions",
-        default="NewCam",
+        default=DEFAULT_CAMERA_ACTION,
     )  # type: ignore
     xv2_cam_rename_name: StringProperty(
         name="Rename Action",
         description="New base name for the currently assigned Node/Target actions",
         default="",
     )  # type: ignore
-    xv2_cam_status: StringProperty(name="Status", default="")  # type: ignore
     link_armature: bpy.props.PointerProperty(  # type: ignore
         name="Armature",
         type=bpy.types.Object,
-        poll=lambda self, obj: obj and obj.type == "ARMATURE",
+        poll=armature_poll,
     )
     link_bone: EnumProperty(  # type: ignore
         name="Bone",
@@ -201,7 +183,7 @@ class CameraEANProperties(bpy.types.PropertyGroup):
 class XV2_OT_cam_create_actions(bpy.types.Operator):
     bl_idname = "xv2_cam.create_actions"
     bl_label = "Create new action"
-    bl_description = "Create Node/Target/FOV actions and assign to camera and target"
+    bl_description = "Create Node and Target actions and assign them to the camera and target"
 
     def execute(self, context):
         cam_obj = _find_camera_object(context)
@@ -209,45 +191,25 @@ class XV2_OT_cam_create_actions(bpy.types.Operator):
             self.report({"ERROR"}, "No camera selected")
             return {"CANCELLED"}
 
-        base = context.scene.xv2_cam_props.xv2_cam_new_name.strip() or "NewCam"
-        node_name = f"Node_{base}"
-        data_name = f"{node_name}_data"
-        target_name = f"Target_{base}"
+        base = context.scene.xv2_cam_props.xv2_cam_new_name.strip() or DEFAULT_CAMERA_ACTION
+        node_name, target_name = camera_action_names(base)
 
-        target_obj = None
-        for obj in context.collection.objects:
-            if obj.type == "EMPTY" and obj.name.lower().startswith("cameratarget"):
-                target_obj = obj
-                break
+        target_obj = _find_camera_target(context)
         if target_obj is None:
-            self.report({"ERROR"}, "CameraTarget not found in this collection")
+            self.report({"ERROR"}, f"{CAMERA_TARGET_NAME} not found in this collection")
             return {"CANCELLED"}
 
-        node_action = bpy.data.actions.get(node_name) or bpy.data.actions.new(node_name)
-        node_action.use_fake_user = True
-        data_action = bpy.data.actions.get(data_name) or bpy.data.actions.new(data_name)
-        data_action.use_fake_user = True
-        target_action = bpy.data.actions.get(target_name) or bpy.data.actions.new(target_name)
-        target_action.use_fake_user = True
-
-        cam_obj.animation_data_create()
-        cam_obj.animation_data.action = node_action
-        cam_obj.data.animation_data_create()
-        cam_obj.data.animation_data.action = data_action
-        target_obj.animation_data_create()
-        target_obj.animation_data.action = target_action
+        for obj, action_name in ((cam_obj, node_name), (target_obj, target_name)):
+            action = bpy.data.actions.get(action_name) or bpy.data.actions.new(action_name)
+            action.use_fake_user = True
+            _set_action(obj, action)
 
         frame = context.scene.frame_current
         cam_obj.keyframe_insert("location", frame=frame)
+        cam_obj.keyframe_insert("scale", frame=frame)
         target_obj.keyframe_insert("location", frame=frame)
-        for prop_name in ("xv2_fov", "xv2_roll"):
-            if not hasattr(cam_obj.data, prop_name):
-                continue
-            value = getattr(cam_obj.data, prop_name)
-            fc = ensure_action_fcurve(data_action, cam_obj.data, prop_name)
-            fc.keyframe_points.insert(frame, value)
+        target_obj.keyframe_insert("rotation_euler", index=1, frame=frame)
 
-        # Update selection
         context.scene.xv2_cam_props.xv2_cam_anim = base
         self.report({"INFO"}, f"Assigned actions {node_name}, {target_name}")
         return {"FINISHED"}
@@ -256,7 +218,7 @@ class XV2_OT_cam_create_actions(bpy.types.Operator):
 class XV2_OT_cam_rename_actions(bpy.types.Operator):
     bl_idname = "xv2_cam.rename_actions"
     bl_label = "Rename action"
-    bl_description = "Rename currently assigned Node/Target/Data actions to a new base name"
+    bl_description = "Rename the assigned Node and Target actions to a new base name"
 
     def execute(self, context):
         cam_obj = _find_camera_object(context)
@@ -276,51 +238,48 @@ class XV2_OT_cam_rename_actions(bpy.types.Operator):
             self.report({"ERROR"}, "Provide a new name")
             return {"CANCELLED"}
 
-        node_old = f"Node_{current_base}"
-        data_old = f"{node_old}_data"
-        target_old = f"Target_{current_base}"
-        node_new = f"Node_{new_base}"
-        data_new = f"{node_new}_data"
-        target_new = f"Target_{new_base}"
+        node_old, target_old = camera_action_names(current_base)
+        node_new, target_new = camera_action_names(new_base)
 
-        # Rename actions if they exist
-        for old, new in ((node_old, node_new), (data_old, data_new), (target_old, target_new)):
+        for old, new in ((node_old, node_new), (target_old, target_new)):
             act = bpy.data.actions.get(old)
             if act:
                 act.name = new
                 act.use_fake_user = True
 
-        # Update assignments
-        cam_obj.animation_data_create()
-        cam_obj.animation_data.action = bpy.data.actions.get(node_new)
-        if cam_obj.data:
-            cam_obj.data.animation_data_create()
-            cam_obj.data.animation_data.action = bpy.data.actions.get(data_new)
+        _set_action(cam_obj, bpy.data.actions.get(node_new))
 
-        target_obj = None
-        for obj in context.collection.objects:
-            if obj.type == "EMPTY" and obj.name.lower().startswith("cameratarget"):
-                target_obj = obj
-                break
+        target_obj = _find_camera_target(context)
         if target_obj:
-            target_obj.animation_data_create()
-            target_obj.animation_data.action = bpy.data.actions.get(target_new)
+            _set_action(target_obj, bpy.data.actions.get(target_new))
 
         context.scene.xv2_cam_props.xv2_cam_anim = new_base
         self.report({"INFO"}, f"Renamed actions to base '{new_base}'")
         return {"FINISHED"}
 
 
-class DATA_PT_xv2_camera_actions(bpy.types.Panel):
+class XV2_OT_cam_key_fov(bpy.types.Operator):
+    bl_idname = "xv2_cam.key_fov"
+    bl_label = "Key FOV"
+    bl_description = "Insert a keyframe for the FOV. The key goes on the camera scale"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _find_camera_object(context) is not None
+
+    def execute(self, context):
+        _find_camera_object(context).keyframe_insert("scale", frame=context.scene.frame_current)
+        return {"FINISHED"}
+
+
+class DATA_PT_xv2_camera_actions(XV2PanelBase, bpy.types.Panel):
     bl_label = "XV2 Camera"
-    bl_space_type = "PROPERTIES"
-    bl_region_type = "WINDOW"
     bl_context = "data"
 
     @classmethod
     def poll(cls, context):
-        cam = context.camera
-        return cam is not None and isinstance(cam, bpy.types.Camera)
+        return context.camera is not None
 
     def draw(self, context):
         layout = self.layout
@@ -338,14 +297,18 @@ class DATA_PT_xv2_camera_actions(bpy.types.Panel):
         else:
             box_anim.label(text="Sets actions on Node/Target (if found).")
 
-        box_create = layout.box()
-        box_create.label(text="Create / Rename", icon="FILE_NEW")
         cam_obj = _find_camera_object(context)
         if cam_obj:
+            box_create = layout.box()
+            box_create.label(text="Create / Rename", icon="FILE_NEW")
             fov_box = layout.box()
             fov_box.label(text="Lens", icon="CAMERA_DATA")
-            fov_box.prop(cam_obj.data, "xv2_fov", text="FOV (deg)")
-            fov_box.prop(cam_obj.data, "xv2_roll", text="Roll (deg)")
+            row = fov_box.row(align=True)
+            row.prop(cam_obj, "xv2_fov", text="FOV (deg)")
+            row.operator("xv2_cam.key_fov", text="", icon="KEY_HLT")
+            target_obj = track_target(cam_obj)
+            if target_obj is not None:
+                fov_box.prop(target_obj, "rotation_euler", index=1, text="Roll")
 
             box_create.prop(props, "xv2_cam_new_name", text="New action base")
             box_create.operator("xv2_cam.create_actions", icon="ADD")
@@ -361,20 +324,11 @@ class DATA_PT_xv2_camera_actions(bpy.types.Panel):
             layout.label(text="Select a camera object.", icon="INFO")
 
 
-classes = [
+CLASSES = [
     CameraEANProperties,
     DATA_PT_xv2_camera_actions,
     XV2_OT_cam_create_actions,
-    XV2_OT_cam_rename_actions,
+    XV2_OT_cam_key_fov,
     XV2_OT_cam_link_bone,
-]
-
-
-__all__ = [
-    "CameraEANProperties",
-    "DATA_PT_xv2_camera_actions",
-    "XV2_OT_cam_create_actions",
-    "XV2_OT_cam_rename_actions",
-    "XV2_OT_cam_link_bone",
-    "classes",
+    XV2_OT_cam_rename_actions,
 ]

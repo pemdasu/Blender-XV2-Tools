@@ -1,36 +1,24 @@
-from .camera_props import (
-    CameraEANProperties,
-    DATA_PT_xv2_camera_actions,
-    XV2_OT_cam_create_actions,
-    XV2_OT_cam_link_bone,
-    XV2_OT_cam_rename_actions,
-)
-from .panels import classes as PANEL_CLASSES
-from .samplers import (
-    EMD_OT_texture_sampler_add,
-    EMD_OT_texture_sampler_remove,
-    EMD_UL_texture_samplers,
-    EMDTextureSamplerPropertyGroup,
-    PROPERTIES_PT_emd_texture_samplers,
-    collection_to_sampler_defs,
-    sampler_defs_to_collection,
-)
-from .scd import XV2_OT_scd_link_to_armature, link_scd_armatures
+from .camera_props import CAMERA_FOV_PROPERTY, CameraEANProperties
+from .camera_props import CLASSES as CAMERA_CLASSES
+from .outline import OUTLINE_PROPERTY, VIEW3D_PT_xv2_display
+from .panels import CLASSES as PANEL_CLASSES
+from .samplers import CLASSES as SAMPLER_CLASSES
+from .samplers import EMDTextureSamplerPropertyGroup
+from .scd import CLASSES as SCD_CLASSES
+
+# The sampler panel registers before the panels that use it as their parent.
+UI_CLASSES = [
+    *SAMPLER_CLASSES,
+    *SCD_CLASSES,
+    *CAMERA_CLASSES,
+    *PANEL_CLASSES,
+    VIEW3D_PT_xv2_display,
+]
 
 __all__ = [
-    "PANEL_CLASSES",
-    "EMDTextureSamplerPropertyGroup",
-    "sampler_defs_to_collection",
-    "collection_to_sampler_defs",
-    "EMD_UL_texture_samplers",
-    "EMD_OT_texture_sampler_add",
-    "EMD_OT_texture_sampler_remove",
-    "PROPERTIES_PT_emd_texture_samplers",
-    "XV2_OT_scd_link_to_armature",
-    "link_scd_armatures",
+    "CAMERA_FOV_PROPERTY",
     "CameraEANProperties",
-    "DATA_PT_xv2_camera_actions",
-    "XV2_OT_cam_create_actions",
-    "XV2_OT_cam_link_bone",
-    "XV2_OT_cam_rename_actions",
+    "EMDTextureSamplerPropertyGroup",
+    "OUTLINE_PROPERTY",
+    "UI_CLASSES",
 ]

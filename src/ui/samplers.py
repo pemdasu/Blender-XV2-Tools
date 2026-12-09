@@ -1,12 +1,15 @@
 import bpy
-from bpy.props import (
-    EnumProperty,
-    FloatProperty,
-    IntProperty,
-)
+from bpy.props import EnumProperty, FloatProperty, IntProperty
 
-from ..xv2.EMD import EMD_TextureSamplerDef
-from ..xv2.EMD.material_sync import update_samplers
+from ..xv2.EMD.material_sync import SAMPLER_FIELDS, update_samplers
+from .panels import XV2PanelBase, active_material
+
+ADDRESS_MODE_ITEMS = (("0", "Wrap", ""), ("1", "Mirror", ""), ("2", "Clamp", ""))
+FILTER_ITEMS = (("0", "None", ""), ("1", "Point", ""), ("2", "Linear", ""))
+
+
+def _sampler_enum(name: str, items, default: str):
+    return EnumProperty(name=name, items=items, default=default, update=update_samplers)
 
 
 class EMDTextureSamplerPropertyGroup(bpy.types.PropertyGroup):
@@ -14,82 +17,12 @@ class EMDTextureSamplerPropertyGroup(bpy.types.PropertyGroup):
     texture_index: IntProperty(  # type: ignore
         name="Texture Index", default=0, min=0, max=255, update=update_samplers
     )
-    address_mode_u: EnumProperty(  # type: ignore
-        name="Address U",
-        items=(
-            ("0", "Wrap", ""),
-            ("1", "Mirror", ""),
-            ("2", "Clamp", ""),
-        ),
-        default="0",
-        update=update_samplers,
-    )
-    address_mode_v: EnumProperty(  # type: ignore
-        name="Address V",
-        items=(
-            ("0", "Wrap", ""),
-            ("1", "Mirror", ""),
-            ("2", "Clamp", ""),
-        ),
-        default="0",
-        update=update_samplers,
-    )
-    filtering_min: EnumProperty(  # type: ignore
-        name="Filter Min",
-        items=(
-            ("0", "None", ""),
-            ("1", "Point", ""),
-            ("2", "Linear", ""),
-        ),
-        default="2",
-        update=update_samplers,
-    )
-    filtering_mag: EnumProperty(  # type: ignore
-        name="Filter Mag",
-        items=(
-            ("0", "None", ""),
-            ("1", "Point", ""),
-            ("2", "Linear", ""),
-        ),
-        default="2",
-        update=update_samplers,
-    )
+    address_mode_u: _sampler_enum("Address U", ADDRESS_MODE_ITEMS, "0")  # type: ignore
+    address_mode_v: _sampler_enum("Address V", ADDRESS_MODE_ITEMS, "0")  # type: ignore
+    filtering_min: _sampler_enum("Filter Min", FILTER_ITEMS, "2")  # type: ignore
+    filtering_mag: _sampler_enum("Filter Mag", FILTER_ITEMS, "2")  # type: ignore
     scale_u: FloatProperty(name="Scale U", default=1.0, update=update_samplers)  # type: ignore
     scale_v: FloatProperty(name="Scale V", default=1.0, update=update_samplers)  # type: ignore
-
-
-def sampler_defs_to_collection(material, samplers: list[EMD_TextureSamplerDef]):
-    material.emd_texture_samplers.clear()
-    for sampler in samplers:
-        item = material.emd_texture_samplers.add()
-        item.flag0 = int(sampler.flag0)
-        item.texture_index = int(sampler.texture_index)
-        item.address_mode_u = str(int(sampler.address_mode_u))
-        item.address_mode_v = str(int(sampler.address_mode_v))
-        item.filtering_min = str(int(sampler.filtering_min))
-        item.filtering_mag = str(int(sampler.filtering_mag))
-        item.scale_u = float(sampler.scale_u)
-        item.scale_v = float(sampler.scale_v)
-
-
-def collection_to_sampler_defs(material) -> list[EMD_TextureSamplerDef]:
-    samplers: list[EMD_TextureSamplerDef] = []
-    for item in material.emd_texture_samplers:
-        sampler = EMD_TextureSamplerDef()
-        sampler.flag0 = int(item.flag0)
-        sampler.texture_index = int(item.texture_index)
-        sampler.address_mode_u = int(item.address_mode_u)
-        sampler.address_mode_v = int(item.address_mode_v)
-        sampler.filtering_min = int(item.filtering_min)
-        sampler.filtering_mag = int(item.filtering_mag)
-        sampler.scale_u = float(item.scale_u)
-        sampler.scale_v = float(item.scale_v)
-        samplers.append(sampler)
-    return samplers
-
-
-def active_material(context):
-    return context.material or (context.object.active_material if context.object else None)
 
 
 class EMD_UL_texture_samplers(bpy.types.UIList):
@@ -140,10 +73,8 @@ class EMD_OT_texture_sampler_remove(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class PROPERTIES_PT_emd_texture_samplers(bpy.types.Panel):
+class PROPERTIES_PT_emd_texture_samplers(XV2PanelBase, bpy.types.Panel):
     bl_label = "Xenoverse 2 EMD"
-    bl_space_type = "PROPERTIES"
-    bl_region_type = "WINDOW"
     bl_context = "material"
 
     @classmethod
@@ -174,16 +105,7 @@ class PROPERTIES_PT_emd_texture_samplers(bpy.types.Panel):
         if 0 <= index < len(material.emd_texture_samplers):
             sampler = material.emd_texture_samplers[index]
             inner = box.box()
-            for name in (
-                "texture_index",
-                "flag0",
-                "address_mode_u",
-                "address_mode_v",
-                "filtering_min",
-                "filtering_mag",
-                "scale_u",
-                "scale_v",
-            ):
+            for name in SAMPLER_FIELDS:
                 inner.prop(sampler, name)
 
         emm_box = layout.box()
@@ -195,3 +117,12 @@ class PROPERTIES_PT_emd_texture_samplers(bpy.types.Panel):
             emm_box.label(text="No EMM parameters.", icon="INFO")
         for param in props.emm_params:
             emm_box.prop(param, "value", text=param.name)
+
+
+CLASSES = [
+    EMDTextureSamplerPropertyGroup,
+    EMD_UL_texture_samplers,
+    EMD_OT_texture_sampler_add,
+    EMD_OT_texture_sampler_remove,
+    PROPERTIES_PT_emd_texture_samplers,
+]

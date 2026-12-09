@@ -1,9 +1,26 @@
+import bpy
 from bpy.props import BoolProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
-from ..xv2.EAN.exporter import export_cam_ean, export_ean
+from ..utils import is_armature, report_export, set_standard_view
+from ..xv2.EAN.exporter_cam import export_cam_ean
+from ..xv2.EAN.exporter_char import export_ean
 from ..xv2.EAN.importer import import_cam_ean, import_ean_animations
+from ..xv2.EAN.names import CAMERA_NODE_PREFIX, CAMERA_TARGET_PREFIX
+from ..xv2.EAN.pose_preview import render_pose_previews
+from ..xv2.ESK.rig import build_control_rig
+from ..xv2.props import (
+    CONTROL_RIG_IMPORT_PROPERTY,
+    DUMMY_KEYS_PROPERTY,
+    GAME_VIEW_IMPORT_PROPERTY,
+)
+
+BAKE_VISUAL_KEYING_PROPERTY = BoolProperty(
+    name="Bake with Visual Keying",
+    description="Sample every frame so constraint, driver, and IK motion is baked into the export",
+    default=True,
+)
 
 
 class IMPORT_OT_cam_ean(Operator, ImportHelper):
@@ -12,21 +29,17 @@ class IMPORT_OT_cam_ean(Operator, ImportHelper):
 
     filename_ext = ".cam.ean"
     filter_glob: StringProperty(default="*.cam.ean", options={"HIDDEN"})  # type: ignore
+    game_view: GAME_VIEW_IMPORT_PROPERTY  # type: ignore
 
     def execute(self, context):
-        created = import_cam_ean(self.filepath)
+        created = import_cam_ean(self.filepath, unmirror=self.game_view)
         if created:
-            context.scene.view_settings.view_transform = "Standard"
+            set_standard_view(context.scene)
             self.report({"INFO"}, "Imported camera EAN")
             return {"FINISHED"}
 
-        self.report({"WARNING"}, "Not a camera EAN or nothing was created.")
+        self.report({"WARNING"}, "The file is not a camera EAN, or the import created nothing.")
         return {"CANCELLED"}
-
-
-# ---------------------------------------------------------------------------
-# Export operator
-# ---------------------------------------------------------------------------
 
 
 class IMPORT_OT_ean(Operator, ImportHelper):
@@ -40,27 +53,49 @@ class IMPORT_OT_ean(Operator, ImportHelper):
         description="Ignore the selected armature and build one from the EAN skeleton",
         default=False,
     )
-    preserve_bone_axes: BoolProperty(  # type: ignore
-        name="Preserve Bone Axes",
-        description=("When creating/replacing an armature, build bones from source local axes"),
+    pose_assets: BoolProperty(  # type: ignore
+        name="Pose Library",
+        description=(
+            "Mark each one-frame animation as a pose asset, for example the faces in a fce.ean"
+        ),
         default=False,
     )
+    control_rig: CONTROL_RIG_IMPORT_PROPERTY  # type: ignore
+    game_view: GAME_VIEW_IMPORT_PROPERTY  # type: ignore
 
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "replace_armature")
-        layout.prop(self, "preserve_bone_axes")
+        layout.prop(self, "pose_assets")
+        layout.prop(self, "control_rig")
+        layout.prop(self, "game_view")
 
     def execute(self, context):
-        target = context.object if context.object and context.object.type == "ARMATURE" else None
+        target = context.object if is_armature(context.object) else None
+        old_actions = set(bpy.data.actions)
         arm = import_ean_animations(
             self.filepath,
             target_armature=target,
             replace_armature=self.replace_armature,
-            preserve_bone_axes=self.preserve_bone_axes,
+            pose_assets=self.pose_assets,
         )
         if arm:
-            context.scene.view_settings.view_transform = "Standard"
+            if self.control_rig:
+                build_control_rig(arm)
+            if self.game_view:
+                arm.xv2_armature.game_view = True
+            set_standard_view(context.scene)
+            if self.pose_assets:
+                poses = [
+                    action
+                    for action in bpy.data.actions
+                    if action.asset_data and action not in old_actions
+                ]
+                if not render_pose_previews(arm, poses):
+                    self.report(
+                        {"WARNING"}, "No mesh uses this armature, so the poses have no previews."
+                    )
+                    return {"FINISHED"}
             self.report({"INFO"}, f"Imported EAN onto armature {arm.name}")
             return {"FINISHED"}
         self.report({"WARNING"}, "Nothing imported.")
@@ -73,32 +108,18 @@ class EXPORT_OT_cam_ean(Operator, ExportHelper):
 
     filename_ext = ".cam.ean"
     filter_glob: StringProperty(default="*.cam.ean", options={"HIDDEN"})  # type: ignore
-    bake_visual_keying: BoolProperty(  # type: ignore
-        name="Bake with Visual Keying",
-        description=(
-            "Sample every frame so constraint, driver, and IK motion is baked into the export"
-        ),
-        default=True,
-    )
+    bake_visual_keying: BAKE_VISUAL_KEYING_PROPERTY  # type: ignore
 
     def check(self, context):
-        # ExportHelper's default check() runs os.path.splitext, which only sees ".ean" in the
-        # compound ".cam.ean" extension and re-appends the full ext on every keystroke. Handle the
-        # compound extension ourselves: strip any trailing extension pieces, then add exactly one.
-        ext = self.filename_ext
+        # The default check() sees only ".ean" in ".cam.ean". It adds the extension again on each
+        # key press.
         filepath = self.filepath
         if not filepath:
             return False
         base = filepath
-        while True:
-            lowered = base.lower()
-            for piece in (ext.lower(), ".ean", ".cam"):
-                if lowered.endswith(piece):
-                    base = base[: -len(piece)]
-                    break
-            else:
-                break
-        new_path = base + ext
+        while base.lower().endswith((".cam", ".ean")):
+            base = base[:-4]
+        new_path = base + self.filename_ext
         if new_path != filepath:
             self.filepath = new_path
             return True
@@ -115,7 +136,8 @@ class EXPORT_OT_cam_ean(Operator, ExportHelper):
             return {"FINISHED"}
         self.report(
             {"ERROR"},
-            "Failed to export Camera EAN. Select a camera rig (Node_/Target_ actions) "
+            f"Failed to export Camera EAN. Select a camera rig ({CAMERA_NODE_PREFIX}/"
+            f"{CAMERA_TARGET_PREFIX} actions) "
             "or a legacy rig (camera named 'Node' with +Name/-Name action pairs).",
         )
         return {"CANCELLED"}
@@ -127,18 +149,8 @@ class EXPORT_OT_ean(Operator, ExportHelper):
 
     filename_ext = ".ean"
     filter_glob: StringProperty(default="*.ean", options={"HIDDEN"})  # type: ignore
-    add_dummy_rest_keys: BoolProperty(  # type: ignore
-        name="Add Dummy Keyframes",
-        description="Add a rest pose keyframe at frame 0 for bones with no keyframes",
-        default=False,
-    )
-    bake_visual_keying: BoolProperty(  # type: ignore
-        name="Bake with Visual Keying",
-        description=(
-            "Sample every frame so constraint, driver, and IK motion is baked into the export"
-        ),
-        default=True,
-    )
+    add_dummy_rest_keys: DUMMY_KEYS_PROPERTY  # type: ignore
+    bake_visual_keying: BAKE_VISUAL_KEYING_PROPERTY  # type: ignore
 
     def draw(self, context):
         layout = self.layout
@@ -146,21 +158,13 @@ class EXPORT_OT_ean(Operator, ExportHelper):
         layout.prop(self, "bake_visual_keying")
 
     def execute(self, context):
-        arm = context.object if context.object and context.object.type == "ARMATURE" else None
-        if arm is None:
-            self.report({"ERROR"}, "Select an armature to export.")
-            return {"CANCELLED"}
-        ok, error = export_ean(
+        result = export_ean(
             self.filepath,
-            arm,
+            context.object,
             add_dummy_rest=self.add_dummy_rest_keys,
             bake_visual_keying=self.bake_visual_keying,
         )
-        if ok:
-            self.report({"INFO"}, "Exported EAN")
-            return {"FINISHED"}
-        self.report({"ERROR"}, error or "Failed to export EAN.")
-        return {"CANCELLED"}
+        return report_export(self, result, "EAN")
 
 
 CLASSES = [

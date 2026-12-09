@@ -2,26 +2,17 @@ from bpy.props import BoolProperty, IntProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
+from ..utils import is_armature, report_export, set_standard_view
 from ..xv2.EMA.exporter import export_ema
 from ..xv2.EMA.importer import import_ema_animations
 from ..xv2.EMA.material import export_mat_ema, import_mat_ema
 from ..xv2.EMM.exporter import collect_object_materials
+from ..xv2.props import DUMMY_KEYS_PROPERTY
 
 
-def is_obj_ema_path(path: str) -> bool:
-    return path.lower().endswith(".obj.ema")
-
-
-def is_mat_ema_path(path: str) -> bool:
-    return path.lower().endswith(".mat.ema")
-
-
-def _context_materials(context) -> list:
+def context_materials(context) -> list:
     active = context.active_object
-    if active is not None and active.type == "ARMATURE":
-        objects = active.children_recursive
-    else:
-        objects = context.selected_objects
+    objects = active.children_recursive if is_armature(active) else context.selected_objects
     return collect_object_materials(objects)
 
 
@@ -49,12 +40,12 @@ class IMPORT_OT_ema(Operator, ImportHelper):
         layout.prop(self, "animation_index")
 
     def execute(self, context):
-        if is_mat_ema_path(self.filepath):
+        if self.filepath.lower().endswith(".mat.ema"):
             return self._import_mat(context)
-        if not is_obj_ema_path(self.filepath):
+        if not self.filepath.lower().endswith(".obj.ema"):
             self.report({"ERROR"}, "Only .obj.ema and .mat.ema files are supported.")
             return {"CANCELLED"}
-        target = context.object if context.object and context.object.type == "ARMATURE" else None
+        target = context.object if is_armature(context.object) else None
         try:
             arm = import_ema_animations(
                 self.filepath,
@@ -67,14 +58,14 @@ class IMPORT_OT_ema(Operator, ImportHelper):
             return {"CANCELLED"}
 
         if arm:
-            context.scene.view_settings.view_transform = "Standard"
+            set_standard_view(context.scene)
             self.report({"INFO"}, f"Imported EMA onto armature {arm.name}")
             return {"FINISHED"}
         self.report({"WARNING"}, "Nothing imported.")
         return {"CANCELLED"}
 
     def _import_mat(self, context):
-        materials = _context_materials(context)
+        materials = context_materials(context)
         if not materials:
             self.report({"ERROR"}, "Select the EMO armature or meshes that use these materials.")
             return {"CANCELLED"}
@@ -101,33 +92,17 @@ class EXPORT_OT_ema(Operator, ExportHelper):
 
     filename_ext = ".ema"
     filter_glob: StringProperty(default="*.obj.ema;*.mat.ema", options={"HIDDEN"})  # type: ignore
-    add_dummy_rest_keys: BoolProperty(  # type: ignore
-        name="Add Dummy Keyframes",
-        description="Add a rest pose keyframe at frame 0 for bones with no keyframes",
-        default=False,
-    )
+    add_dummy_rest_keys: DUMMY_KEYS_PROPERTY  # type: ignore
 
     def execute(self, context):
-        if is_mat_ema_path(self.filepath):
-            ok, error = export_mat_ema(self.filepath, _context_materials(context))
-            if ok:
-                self.report({"INFO"}, "Exported mat.ema")
-                return {"FINISHED"}
-            self.report({"ERROR"}, error or "Failed to export mat.ema.")
-            return {"CANCELLED"}
-        if not is_obj_ema_path(self.filepath):
+        if self.filepath.lower().endswith(".mat.ema"):
+            result = export_mat_ema(self.filepath, context_materials(context))
+            return report_export(self, result, "mat.ema")
+        if not self.filepath.lower().endswith(".obj.ema"):
             self.report({"ERROR"}, "EMA export only writes .obj.ema and .mat.ema files.")
             return {"CANCELLED"}
-        arm = context.object if context.object and context.object.type == "ARMATURE" else None
-        if arm is None:
-            self.report({"ERROR"}, "Select an armature to export.")
-            return {"CANCELLED"}
-        ok, error = export_ema(self.filepath, arm, add_dummy_rest=self.add_dummy_rest_keys)
-        if ok:
-            self.report({"INFO"}, "Exported EMA")
-            return {"FINISHED"}
-        self.report({"ERROR"}, error or "Failed to export EMA.")
-        return {"CANCELLED"}
+        result = export_ema(self.filepath, context.object, add_dummy_rest=self.add_dummy_rest_keys)
+        return report_export(self, result, "EMA")
 
 
 CLASSES = [

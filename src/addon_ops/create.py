@@ -1,13 +1,16 @@
-import math
-
 import bmesh
 import bpy
 from bpy.props import EnumProperty, IntProperty, StringProperty
 from bpy.types import Menu
 
+from ..utils import is_armature, new_empty, parent_keep_world
 from ..xv2.EAN.exporter_char import action_anim_index
 from ..xv2.EAN.importer import create_camera_rig
+from ..xv2.EAN.names import DEFAULT_CAMERA_ACTION, build_action_name
 from ..xv2.EMD.importer import create_material
+from ..xv2.ESK import build_armature, finish_esk_armature, orient_armature
+from ..xv2.ESK.race import RACES, race_esk
+from ..xv2.props import MAP_ROLES
 
 BASE_BONE_NAME = "b_C_Base"
 
@@ -20,16 +23,13 @@ def _link(context, obj: bpy.types.Object, parent: bpy.types.Object | None = None
 
 
 def _new_empty(context, name: str, parent: bpy.types.Object | None = None) -> bpy.types.Object:
-    empty = bpy.data.objects.new(name, None)
-    empty.empty_display_type = "PLAIN_AXES"
-    empty.empty_display_size = 0.1
-    return _link(context, empty, parent)
+    return new_empty(context.collection, name, 0.1, parent)
 
 
 def _new_cube_mesh(name: str) -> bpy.types.Mesh:
     mesh = bpy.data.meshes.new(name)
     bm = bmesh.new()
-    # Inside the rotated armature +Y is up, so lift the cube onto the ground.
+    # +Y is up inside the rotated armature.
     bmesh.ops.create_cube(bm, size=1.0)
     bmesh.ops.translate(bm, verts=bm.verts, vec=(0.0, 0.5, 0.0))
     bm.to_mesh(mesh)
@@ -38,7 +38,8 @@ def _new_cube_mesh(name: str) -> bpy.types.Mesh:
 
 
 def _remove_unused_data(collection, name: str) -> None:
-    # A deleted object leaves its data with no users. Remove it so the new data keeps the name.
+    # A deleted object leaves its data with no users. Remove that data, so the new data keeps the
+    # name.
     old = collection.get(name)
     if old is not None and old.users == 0:
         collection.remove(old)
@@ -47,14 +48,6 @@ def _remove_unused_data(collection, name: str) -> None:
 def _to_object_mode(context) -> None:
     if context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
-
-
-def _parent_keep_world(context, child: bpy.types.Object, parent: bpy.types.Object) -> None:
-    world_matrix = child.matrix_world.copy()
-    # New parents have no world matrix until the view layer updates.
-    context.view_layer.update()
-    child.parent = parent
-    child.matrix_world = world_matrix
 
 
 def _select_only(context, obj: bpy.types.Object) -> None:
@@ -66,7 +59,7 @@ def _select_only(context, obj: bpy.types.Object) -> None:
 
 def _new_basic_armature(context, name: str) -> bpy.types.Object:
     arm_obj = _link(context, bpy.data.objects.new(name, bpy.data.armatures.new(name)))
-    arm_obj.rotation_euler[0] = math.radians(90.0)
+    orient_armature(arm_obj)
     arm_obj.data.display_type = "STICK"
     arm_obj.xv2_armature.root_name = name
     _select_only(context, arm_obj)
@@ -75,6 +68,16 @@ def _new_basic_armature(context, name: str) -> bpy.types.Object:
     base_bone.head = (0.0, 0.0, 0.0)
     base_bone.tail = (0.0, 0.1, 0.0)
     bpy.ops.object.mode_set(mode="OBJECT")
+    return arm_obj
+
+
+def _new_race_armature(context, name: str, race: str) -> bpy.types.Object:
+    esk = race_esk(race)
+    arm_obj = build_armature(esk, name)
+    # Keep the race skeleton ID so the ESK matches the game race EAN files.
+    finish_esk_armature(arm_obj, esk, "")
+    arm_obj.xv2_armature.root_name = f"EXP_{name}"
+    _select_only(context, arm_obj)
     return arm_obj
 
 
@@ -88,6 +91,17 @@ class XV2_OT_create_character(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     name: StringProperty(name="Name", default="NEW_000")  # type: ignore
+    skeleton: EnumProperty(  # type: ignore
+        name="Skeleton",
+        items=(
+            ("BASIC", "Basic", "One b_C_Base bone"),
+            *((race, race, f"Vanilla {race} race skeleton") for race in RACES),
+        ),
+        default="BASIC",
+    )
+
+    def invoke(self, context, _event):
+        return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
         name = self.name.strip() or "NEW_000"
@@ -101,7 +115,10 @@ class XV2_OT_create_character(bpy.types.Operator):
         _to_object_mode(context)
 
         _remove_unused_data(bpy.data.armatures, name)
-        arm_obj = _new_basic_armature(context, name)
+        if self.skeleton == "BASIC":
+            arm_obj = _new_basic_armature(context, name)
+        else:
+            arm_obj = _new_race_armature(context, name, self.skeleton)
 
         model_empty = _new_empty(context, f"{name}_model", arm_obj)
         mesh_empty = _new_empty(context, f"{name}_mesh", model_empty)
@@ -113,7 +130,7 @@ class XV2_OT_create_character(bpy.types.Operator):
             mesh_obj = _link(context, bpy.data.objects.new(mesh_name, mesh_data), mesh_empty)
         else:
             mesh_obj = source_mesh
-            _parent_keep_world(context, mesh_obj, mesh_empty)
+            parent_keep_world(mesh_obj, mesh_empty)
 
         bone_names = {bone.name for bone in arm_obj.data.bones}
         if not any(group.name in bone_names for group in mesh_obj.vertex_groups):
@@ -122,7 +139,7 @@ class XV2_OT_create_character(bpy.types.Operator):
         if not any(mod.type == "ARMATURE" for mod in mesh_obj.modifiers):
             mesh_obj.modifiers.new("Armature", "ARMATURE").object = arm_obj
         if not mesh_obj.data.materials:
-            mesh_obj.data.materials.append(create_material(name, source_format="EMD"))
+            mesh_obj.data.materials.append(create_material(name))
 
         _select_only(context, arm_obj)
         return {"FINISHED"}
@@ -144,22 +161,22 @@ class XV2_OT_create_animation(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.active_object is not None and context.active_object.type == "ARMATURE"
+        return is_armature(context.active_object)
 
     def execute(self, context):
         arm_obj = context.active_object
-        prefix = f"{arm_obj.name}|"
         used = {
             action_anim_index(action, -1)
             for action in bpy.data.actions
-            if action.name.startswith(prefix)
+            if action.name.startswith(f"{arm_obj.name}|")
         }
         index = self.index if self.index >= 0 else max(used, default=-1) + 1
         if index in used:
             self.report({"ERROR"}, f"EAN index {index} is already used on {arm_obj.name}.")
             return {"CANCELLED"}
 
-        action = bpy.data.actions.new(f"{prefix}{index}|{self.label.strip() or 'NEW_ANIM'}")
+        label = self.label.strip() or "NEW_ANIM"
+        action = bpy.data.actions.new(build_action_name(arm_obj.name, index, label))
         action.use_fake_user = True
         action.xv2_action.ean_index = index
         arm_obj.animation_data_create()
@@ -182,16 +199,17 @@ class XV2_OT_create_camera(bpy.types.Operator):
     bl_description = "Create a camera rig with Node and Target actions for Camera EAN export"
     bl_options = {"REGISTER", "UNDO"}
 
-    name: StringProperty(name="Animation Name", default="NewCam")  # type: ignore
+    name: StringProperty(name="Animation Name", default=DEFAULT_CAMERA_ACTION)  # type: ignore
 
     def execute(self, context):
         _to_object_mode(context)
         _rig, target, cam_obj = create_camera_rig()
-        # The track constraint needs the camera and target apart. Start behind a standing character.
+        # The track constraint needs the camera and the target apart. The camera starts behind a
+        # standing character.
         cam_obj.location = (0.0, -3.0, 1.5)
         target.location = (0.0, 0.0, 1.0)
         _select_only(context, cam_obj)
-        context.scene.xv2_cam_props.xv2_cam_new_name = self.name.strip() or "NewCam"
+        context.scene.xv2_cam_props.xv2_cam_new_name = self.name.strip() or DEFAULT_CAMERA_ACTION
         return bpy.ops.xv2_cam.create_actions()
 
 
@@ -230,7 +248,7 @@ def _add_map_entity(
     props.has_visual = True
     props.visual_name = name
     if model_arm is not None:
-        _parent_keep_world(context, model_arm, entity)
+        parent_keep_world(model_arm, entity)
         root = _map_root(map_object)
         stage_folder = root.name.removesuffix("_map") if root is not None else name
         nsk_name = model_arm.xv2_armature.nsk_name or model_arm.name
@@ -273,7 +291,7 @@ class XV2_OT_create_map(bpy.types.Operator):
     def execute(self, context):
         name = self.name.strip() or "NEW"
         active = context.active_object
-        model_arm = active if active is not None and active.type == "ARMATURE" else None
+        model_arm = active if is_armature(active) else None
         _to_object_mode(context)
 
         root = _new_empty(context, f"{name}_map")
@@ -290,6 +308,7 @@ MAP_PART_ITEMS = (
     ("COLLIDER", "Collider", "Add a collider under the selected map object"),
     ("COLLISION_MESH", "Collision Mesh", "Add a collision mesh under the selected collider"),
 )
+MAP_ROLE_LABELS = {role: label for role, label, _description in MAP_ROLES}
 MAP_PART_PARENT_ROLES = {
     "OBJECT": "MAP",
     "ENTITY": "OBJECT",
@@ -315,8 +334,7 @@ class XV2_OT_add_map_part(bpy.types.Operator):
         parent = context.active_object
         parent_role = MAP_PART_PARENT_ROLES[self.role]
         if parent is None or parent.xv2_map.role != parent_role:
-            label = parent_role.replace("_", " ").title()
-            self.report({"ERROR"}, f"Select a map {label} first.")
+            self.report({"ERROR"}, f"Select a map {MAP_ROLE_LABELS[parent_role]} first.")
             return {"CANCELLED"}
         _to_object_mode(context)
         name = self.name.strip() or "NEW"

@@ -31,12 +31,10 @@ def f32(data: bytes, offset: int) -> float:
     return struct.unpack_from("<f", data, offset)[0]
 
 
-__all__ = [
-    "f32",
-    "i16",
-    "i32",
-    "is_valid_offset",
-    "u16",
-    "u32",
-    "u64",
-]
+def read_fixed_cstring(data: bytes, offset: int, size: int, encoding: str) -> str:
+    raw = data[offset : offset + size]
+    return raw.split(b"\x00", 1)[0].decode(encoding, "ignore")
+
+
+def pad_to(buffer: bytearray, alignment: int) -> None:
+    buffer.extend(b"\x00" * (-len(buffer) % alignment))

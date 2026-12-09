@@ -1,7 +1,5 @@
-import contextlib
-
 import bpy
-from bpy.props import CollectionProperty, IntProperty
+from bpy.props import CollectionProperty, IntProperty, PointerProperty, StringProperty
 
 from .addon_ops import (
     MENU_CLASSES,
@@ -14,25 +12,21 @@ from .addon_ops import (
 )
 from .addon_ops.auto_ids import register_auto_ids_handler, unregister_auto_ids_handler
 from .ui import (
-    PANEL_CLASSES,
+    CAMERA_FOV_PROPERTY,
+    OUTLINE_PROPERTY,
+    UI_CLASSES,
     CameraEANProperties,
-    DATA_PT_xv2_camera_actions,
-    EMD_OT_texture_sampler_add,
-    EMD_OT_texture_sampler_remove,
-    EMD_UL_texture_samplers,
     EMDTextureSamplerPropertyGroup,
-    PROPERTIES_PT_emd_texture_samplers,
-    XV2_OT_cam_create_actions,
-    XV2_OT_cam_link_bone,
-    XV2_OT_cam_rename_actions,
-    XV2_OT_scd_link_to_armature,
 )
-from .utils.blender_compat import check_blender_version
+from .xv2.CPK import set_temp_dir
 from .xv2.old_props import register_old_props_handler, unregister_old_props_handler
 from .xv2.props import (
+    HOLD_LEFT_PROPERTY,
+    HOLD_RIGHT_PROPERTY,
     PROPERTY_CLASSES,
     XV2ActionProperties,
     XV2ArmatureProperties,
+    XV2BCSProperties,
     XV2BoneProperties,
     XV2ImageProperties,
     XV2MapProperties,
@@ -40,22 +34,34 @@ from .xv2.props import (
     XV2MeshProperties,
 )
 
-UI_CLASSES = [
-    EMDTextureSamplerPropertyGroup,
-    EMD_UL_texture_samplers,
-    EMD_OT_texture_sampler_add,
-    EMD_OT_texture_sampler_remove,
-    PROPERTIES_PT_emd_texture_samplers,
-    XV2_OT_scd_link_to_armature,
-    CameraEANProperties,
-    DATA_PT_xv2_camera_actions,
-    XV2_OT_cam_create_actions,
-    XV2_OT_cam_link_bone,
-    XV2_OT_cam_rename_actions,
-    *PANEL_CLASSES,
-]
+
+class XV2Preferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
+    cpk_dir: StringProperty(  # type: ignore
+        name="Game CPK Folder",
+        description="Folder with data.cpk, like DB Xenoverse 2/cpk",
+        subtype="DIR_PATH",
+    )
+    temp_dir: StringProperty(  # type: ignore
+        name="Temp Folder",
+        description=(
+            "Folder for the copies of game files and the game file browser. Empty uses the "
+            "system temp folder"
+        ),
+        subtype="DIR_PATH",
+        update=lambda self, _context: set_temp_dir(bpy.path.abspath(self.temp_dir)),
+    )
+
+    def draw(self, context):
+        self.layout.prop(self, "cpk_dir")
+        row = self.layout.row()
+        row.prop(self, "temp_dir")
+        row.operator("xv2.delete_game_file_copies", icon="TRASH")
+
 
 CLASSES = [
+    XV2Preferences,
     *PROPERTY_CLASSES,
     *UI_CLASSES,
     *MENU_CLASSES,
@@ -63,45 +69,39 @@ CLASSES = [
 ]
 
 
-def _register_class(cls):
-    try:
-        bpy.utils.register_class(cls)
-    except ValueError:
-        with contextlib.suppress(RuntimeError):
-            bpy.utils.unregister_class(cls)
-        bpy.utils.register_class(cls)
-
-
-def _unregister_class(cls):
-    with contextlib.suppress(RuntimeError):
-        bpy.utils.unregister_class(cls)
+ATTACHED_PROPERTIES = (
+    (bpy.types.Object, "xv2_armature", PointerProperty(type=XV2ArmatureProperties)),
+    (bpy.types.Object, "xv2_bcs", PointerProperty(type=XV2BCSProperties)),
+    (bpy.types.Bone, "xv2_bone", PointerProperty(type=XV2BoneProperties)),
+    (bpy.types.PoseBone, "xv2_hold_right", HOLD_RIGHT_PROPERTY),
+    (bpy.types.PoseBone, "xv2_hold_left", HOLD_LEFT_PROPERTY),
+    (bpy.types.Action, "xv2_action", PointerProperty(type=XV2ActionProperties)),
+    (bpy.types.Object, "xv2_mesh", PointerProperty(type=XV2MeshProperties)),
+    (bpy.types.Material, "xv2_material", PointerProperty(type=XV2MaterialProperties)),
+    (bpy.types.Image, "xv2_image", PointerProperty(type=XV2ImageProperties)),
+    (bpy.types.Object, "xv2_map", PointerProperty(type=XV2MapProperties)),
+    (
+        bpy.types.Material,
+        "emd_texture_samplers",
+        CollectionProperty(type=EMDTextureSamplerPropertyGroup),
+    ),
+    (bpy.types.Material, "emd_texture_samplers_index", IntProperty(default=0)),
+    (bpy.types.Scene, "xv2_cam_props", PointerProperty(type=CameraEANProperties)),
+    (bpy.types.Object, "xv2_fov", CAMERA_FOV_PROPERTY),
+    (bpy.types.Scene, "xv2_outline", OUTLINE_PROPERTY),
+)
 
 
 def register():
-    check_blender_version()
     register_icons()
 
     for cls in CLASSES:
-        _register_class(cls)
+        bpy.utils.register_class(cls)
 
-    bpy.types.Object.xv2_armature = bpy.props.PointerProperty(type=XV2ArmatureProperties)
-    bpy.types.Bone.xv2_bone = bpy.props.PointerProperty(type=XV2BoneProperties)
-    bpy.types.Action.xv2_action = bpy.props.PointerProperty(type=XV2ActionProperties)
-    bpy.types.Object.xv2_mesh = bpy.props.PointerProperty(type=XV2MeshProperties)
-    bpy.types.Material.xv2_material = bpy.props.PointerProperty(type=XV2MaterialProperties)
-    bpy.types.Image.xv2_image = bpy.props.PointerProperty(type=XV2ImageProperties)
-    bpy.types.Object.xv2_map = bpy.props.PointerProperty(type=XV2MapProperties)
-    bpy.types.Material.emd_texture_samplers = CollectionProperty(
-        type=EMDTextureSamplerPropertyGroup
-    )
-    bpy.types.Material.emd_texture_samplers_index = IntProperty(default=0)
-    bpy.types.Scene.xv2_cam_props = bpy.props.PointerProperty(type=CameraEANProperties)
-    bpy.types.Camera.xv2_fov = bpy.props.FloatProperty(
-        name="XV2 FOV (deg)", description="XV2 vertical FOV in degrees", default=40.0
-    )
-    bpy.types.Camera.xv2_roll = bpy.props.FloatProperty(
-        name="XV2 Roll (deg)", description="XV2 roll in degrees", default=0.0
-    )
+    for owner, name, prop in ATTACHED_PROPERTIES:
+        setattr(owner, name, prop)
+
+    set_temp_dir(bpy.path.abspath(bpy.context.preferences.addons[__package__].preferences.temp_dir))
 
     bpy.types.TOPBAR_MT_file_import.append(menu_func)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
@@ -117,24 +117,10 @@ def unregister():
     unregister_auto_ids_handler()
     unregister_old_props_handler()
 
-    del bpy.types.Object.xv2_armature
-    del bpy.types.Bone.xv2_bone
-    del bpy.types.Action.xv2_action
-    del bpy.types.Object.xv2_mesh
-    del bpy.types.Material.xv2_material
-    del bpy.types.Image.xv2_image
-    del bpy.types.Object.xv2_map
-    del bpy.types.Material.emd_texture_samplers
-    del bpy.types.Material.emd_texture_samplers_index
-    del bpy.types.Scene.xv2_cam_props
-    del bpy.types.Camera.xv2_fov
-    del bpy.types.Camera.xv2_roll
+    for owner, name, _prop in ATTACHED_PROPERTIES:
+        delattr(owner, name)
 
     for cls in reversed(CLASSES):
-        _unregister_class(cls)
+        bpy.utils.unregister_class(cls)
 
     unregister_icons()
-
-
-if __name__ == "__main__":
-    register()
