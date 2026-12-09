@@ -1,7 +1,8 @@
 import struct
+from itertools import islice
 
-from ...utils import half_to_float, read_cstring
-from ...utils.binary import f32, u16, u32
+from ...utils import read_cstring
+from ...utils.binary import u16, u32
 from ..consts import (
     EMD_SIGNATURE,
     VERTEX_BLENDWEIGHT,
@@ -80,151 +81,145 @@ class EMD_File:
         self.models: list[EMD_Model] = []
 
 
+def vertex_format(flags: int) -> str:
+    vec3, vec2 = ("3e2x", "2e") if flags & VERTEX_COMPRESSED else ("3f", "2f")
+    parts = (
+        (VERTEX_POSITION, "3f"),
+        (VERTEX_NORMAL, vec3),
+        (VERTEX_TEXUV, vec2),
+        (VERTEX_TEX2UV, vec2),
+        (VERTEX_TANGENT, vec3),
+        (VERTEX_COLOR, "4B"),
+        (VERTEX_BLENDWEIGHT, "4B" + vec3),
+    )
+    return "<" + "".join(fmt for bit, fmt in parts if flags & bit)
+
+
 def get_vertex_size_from_flags(flags: int) -> int:
-    size = 0
-    is_comp = bool(flags & VERTEX_COMPRESSED)
+    return struct.calcsize(vertex_format(flags))
 
-    if flags & VERTEX_POSITION:
-        size += 3 * 4
-    if flags & VERTEX_NORMAL:
-        size += (4 * 2) if is_comp else (3 * 4)
-    if flags & VERTEX_TEXUV:
-        size += 2 * (2 if is_comp else 4)
-    if flags & VERTEX_TEX2UV:
-        size += 2 * (2 if is_comp else 4)
-    if flags & VERTEX_TANGENT:
-        size += (4 * 2) if is_comp else (3 * 4)
-    if flags & VERTEX_COLOR:
-        size += 4
-    if flags & VERTEX_BLENDWEIGHT:
-        size += 4 + ((4 * 2) if is_comp else (3 * 4))
 
-    return size
+def triangles(indices: list[int]) -> list[tuple[int, int, int]]:
+    return list(zip(indices[0::3], indices[1::3], indices[2::3], strict=False))
+
+
+def aabb(
+    positions: list[tuple[float, float, float]],
+) -> tuple[tuple[float, float, float, float], ...]:
+    if not positions:
+        zero = (0.0, 0.0, 0.0, 0.0)
+        return zero, zero, zero
+    axes = list(zip(*positions, strict=True))
+    low = [min(axis) for axis in axes]
+    high = [max(axis) for axis in axes]
+    size = [top - bottom for bottom, top in zip(low, high, strict=True)]
+    center = [(bottom + top) / 2.0 for bottom, top in zip(low, high, strict=True)]
+    return (*center, size[0]), (*low, size[1]), (*high, size[2])
 
 
 def read_texture_sampler_defs(data: bytes, offset: int, count: int) -> list[EMD_TextureSamplerDef]:
     sampler_defs: list[EMD_TextureSamplerDef] = []
-    ptr = offset
-
-    for _ in range(count):
+    for index in range(count):
         sampler = EMD_TextureSamplerDef()
-        sampler.flag0 = data[ptr + 0]
-        sampler.texture_index = data[ptr + 1]
-
-        address_byte = data[ptr + 2]
-        filtering_byte = data[ptr + 3]
-
-        sampler.address_mode_u = address_byte & 0x0F
-        sampler.address_mode_v = (address_byte >> 4) & 0x0F
-        sampler.filtering_min = filtering_byte & 0x0F
-        sampler.filtering_mag = (filtering_byte >> 4) & 0x0F
-
-        sampler.scale_u = f32(data, ptr + 4)
-        sampler.scale_v = f32(data, ptr + 8)
-
+        (
+            sampler.flag0,
+            sampler.texture_index,
+            address,
+            filtering,
+            sampler.scale_u,
+            sampler.scale_v,
+        ) = struct.unpack_from("<BBBBff", data, offset + 12 * index)
+        sampler.address_mode_u = address & 0x0F
+        sampler.address_mode_v = address >> 4
+        sampler.filtering_min = filtering & 0x0F
+        sampler.filtering_mag = filtering >> 4
         sampler_defs.append(sampler)
-        ptr += 12
-
     return sampler_defs
 
 
 def read_vertices(
     flags: int, data: bytes, offset: int, vertex_count: int, vertex_size: int
 ) -> list[EMD_Vertex]:
+    layout = struct.Struct(vertex_format(flags))
+    if vertex_count and layout.size != vertex_size:
+        raise ValueError(f"VertexSize mismatch: expected {vertex_size}, got {layout.size}")
+
     vertices: list[EMD_Vertex] = []
-    is_compressed = bool(flags & VERTEX_COMPRESSED)
-    vertex_pointer = offset
-
-    for _ in range(vertex_count):
+    for vertex_index in range(vertex_count):
+        values = iter(layout.unpack_from(data, offset + vertex_index * vertex_size))
         vertex = EMD_Vertex()
-        bytes_read = 0
-
         if flags & VERTEX_POSITION:
-            vertex.pos = struct.unpack_from("<3f", data, vertex_pointer + bytes_read)
-            bytes_read += get_vertex_size_from_flags(VERTEX_POSITION)
-
+            vertex.pos = tuple(islice(values, 3))
         if flags & VERTEX_NORMAL:
-            if is_compressed:
-                nx = half_to_float(u16(data, vertex_pointer + bytes_read + 0))
-                ny = half_to_float(u16(data, vertex_pointer + bytes_read + 2))
-                nz = half_to_float(u16(data, vertex_pointer + bytes_read + 4))
-                vertex.normal = (nx, ny, nz)
-                bytes_read += get_vertex_size_from_flags(VERTEX_NORMAL | VERTEX_COMPRESSED)
-            else:
-                vertex.normal = struct.unpack_from("<3f", data, vertex_pointer + bytes_read)
-                bytes_read += get_vertex_size_from_flags(VERTEX_NORMAL)
-
+            vertex.normal = tuple(islice(values, 3))
         if flags & VERTEX_TEXUV:
-            if is_compressed:
-                u = half_to_float(u16(data, vertex_pointer + bytes_read + 0))
-                v = half_to_float(u16(data, vertex_pointer + bytes_read + 2))
-                vertex.uv = (u, 1.0 - v)
-                bytes_read += get_vertex_size_from_flags(VERTEX_TEXUV | VERTEX_COMPRESSED)
-            else:
-                u, v = struct.unpack_from("<2f", data, vertex_pointer + bytes_read)
-                vertex.uv = (u, 1.0 - v)
-                bytes_read += get_vertex_size_from_flags(VERTEX_TEXUV)
-
+            u, v = islice(values, 2)
+            vertex.uv = (u, 1.0 - v)
         if flags & VERTEX_TEX2UV:
-            if is_compressed:
-                u2 = half_to_float(u16(data, vertex_pointer + bytes_read + 0))
-                v2 = half_to_float(u16(data, vertex_pointer + bytes_read + 2))
-                vertex.uv2 = (u2, 1.0 - v2)
-                bytes_read += get_vertex_size_from_flags(VERTEX_TEX2UV | VERTEX_COMPRESSED)
-            else:
-                u2, v2 = struct.unpack_from("<2f", data, vertex_pointer + bytes_read)
-                vertex.uv2 = (u2, 1.0 - v2)
-                bytes_read += get_vertex_size_from_flags(VERTEX_TEX2UV)
-
+            u, v = islice(values, 2)
+            vertex.uv2 = (u, 1.0 - v)
         if flags & VERTEX_TANGENT:
-            if is_compressed:
-                tx = half_to_float(u16(data, vertex_pointer + bytes_read + 0))
-                ty = half_to_float(u16(data, vertex_pointer + bytes_read + 2))
-                tz = half_to_float(u16(data, vertex_pointer + bytes_read + 4))
-                vertex.tangent = (tx, ty, tz)
-                bytes_read += get_vertex_size_from_flags(VERTEX_TANGENT | VERTEX_COMPRESSED)
-            else:
-                tx, ty, tz = struct.unpack_from("<3f", data, vertex_pointer + bytes_read)
-                vertex.tangent = (tx, ty, tz)
-                bytes_read += get_vertex_size_from_flags(VERTEX_TANGENT)
-
+            vertex.tangent = tuple(islice(values, 3))
         if flags & VERTEX_COLOR:
-            r, g, b, a = struct.unpack_from("<4B", data, vertex_pointer + bytes_read)
-            vertex.color = (r / 255.0, g / 255.0, b / 255.0, a / 255.0)
-            bytes_read += get_vertex_size_from_flags(VERTEX_COLOR)
-
+            vertex.color = tuple(channel / 255.0 for channel in islice(values, 4))
         if flags & VERTEX_BLENDWEIGHT:
-            bone_id0, bone_id1, bone_id2, bone_id3 = struct.unpack_from(
-                "<4B", data, vertex_pointer + bytes_read
-            )
-            vertex.bone_ids = [bone_id0, bone_id1, bone_id2, bone_id3]
-
-            if is_compressed:
-                weight0 = half_to_float(u16(data, vertex_pointer + bytes_read + 4))
-                weight1 = half_to_float(u16(data, vertex_pointer + bytes_read + 6))
-                weight2 = half_to_float(u16(data, vertex_pointer + bytes_read + 8))
-                bytes_read += get_vertex_size_from_flags(VERTEX_BLENDWEIGHT | VERTEX_COMPRESSED)
-            else:
-                weight0, weight1, weight2 = struct.unpack_from(
-                    "<3f", data, vertex_pointer + bytes_read + 4
-                )
-                bytes_read += get_vertex_size_from_flags(VERTEX_BLENDWEIGHT)
-
-            weight3 = 1.0 - (weight0 + weight1 + weight2)
-            vertex.bone_weights = [weight0, weight1, weight2, weight3]
-
-        if bytes_read != vertex_size:
-            raise ValueError(f"VertexSize mismatch: expected {vertex_size}, got {bytes_read}")
-
-        vertex_pointer += vertex_size
+            vertex.bone_ids = list(islice(values, 4))
+            weights = list(islice(values, 3))
+            vertex.bone_weights = [*weights, 1.0 - sum(weights)]
         vertices.append(vertex)
 
     return vertices
 
 
+def pack_vertices(vertices: list[EMD_Vertex], flags: int, round_colors: bool) -> bytes:
+    # EMD truncates colors to bytes. EMO rounds and clamps them.
+    layout = struct.Struct(vertex_format(flags))
+    blob = bytearray()
+    for vertex in vertices:
+        values: list = []
+        if flags & VERTEX_POSITION:
+            values += vertex.pos
+        if flags & VERTEX_NORMAL:
+            values += vertex.normal
+        if flags & VERTEX_TEXUV:
+            values += vertex.uv
+        if flags & VERTEX_TEX2UV:
+            values += vertex.uv2
+        if flags & VERTEX_TANGENT:
+            values += vertex.tangent
+        if flags & VERTEX_COLOR:
+            if round_colors:
+                values += [max(0, min(255, round(float(c) * 255.0))) for c in vertex.color]
+            else:
+                r, g, b, a = vertex.color
+                values += [int(r * 255), int(g * 255), int(b * 255), int(a * 255)]
+        if flags & VERTEX_BLENDWEIGHT:
+            values += [int(bone_id) & 0xFF for bone_id in vertex.bone_ids]
+            values += vertex.bone_weights[:3]
+        blob += layout.pack(*values)
+    return bytes(blob)
+
+
+def pack_texture_sampler_defs(samplers: list[EMD_TextureSamplerDef]) -> bytes:
+    blob = bytearray()
+    for sampler in samplers:
+        address_byte = (int(sampler.address_mode_v) << 4) | (int(sampler.address_mode_u) & 0x0F)
+        filtering_byte = (int(sampler.filtering_mag) << 4) | (int(sampler.filtering_min) & 0x0F)
+        blob += struct.pack(
+            "<BBBBff",
+            int(sampler.flag0) & 0xFF,
+            int(sampler.texture_index) & 0xFF,
+            address_byte & 0xFF,
+            filtering_byte & 0xFF,
+            float(sampler.scale_u),
+            float(sampler.scale_v),
+        )
+    return bytes(blob)
+
+
 def parse_emd_bytes(data: bytes) -> EMD_File:
     if u32(data, 0) != EMD_SIGNATURE:
-        raise ValueError("EMD_SIGNATURE not found at 0x0")
+        raise ValueError('EMD signature "#EMD" not found at offset 0.')
 
     emd = EMD_File()
     emd.version = u32(data, 8)
@@ -243,11 +238,8 @@ def parse_emd_bytes(data: bytes) -> EMD_File:
         if model_off_rel != 0:
             model_off = model_off_rel
             model = EMD_Model()
-
-            if name_off != 0:
+            if name_off:
                 model.name = read_cstring(data, name_off)
-            else:
-                model.name = ""
 
             mesh_count = u16(data, model_off + 2)
             mesh_table_offset = model_off + u32(data, model_off + 4)
@@ -261,10 +253,8 @@ def parse_emd_bytes(data: bytes) -> EMD_File:
                 mesh = EMD_Mesh()
 
                 name_rel = u32(data, mesh_off + 48)
-                if name_rel != 0:
+                if name_rel:
                     mesh.name = read_cstring(data, mesh_off + name_rel)
-                else:
-                    mesh.name = ""
 
                 submesh_count = u16(data, mesh_off + 54)
                 submesh_table_offset = mesh_off + u32(data, mesh_off + 56)
@@ -288,10 +278,8 @@ def parse_emd_bytes(data: bytes) -> EMD_File:
                     )
 
                     sub_name_rel = u32(data, sub_off + 64)
-                    if sub_name_rel != 0:
+                    if sub_name_rel:
                         sub.name = read_cstring(data, sub_off + sub_name_rel)
-                    else:
-                        sub.name = ""
 
                     texture_definition_count = data[sub_off + 69]
                     texture_definition_rel = u32(data, sub_off + 72)
@@ -321,31 +309,12 @@ def parse_emd_bytes(data: bytes) -> EMD_File:
 
                         face_ptr = tri_off + face_table_rel if face_table_rel != 0 else tri_off + 16
 
-                        is32 = face_count > 65535
-                        indices: list[int] = []
-
-                        if is32:
-                            for _f in range(face_count):
-                                idx = u32(data, face_ptr)
-                                face_ptr += 4
-                                indices.append(idx)
-                        else:
-                            for _f in range(face_count):
-                                idx = u16(data, face_ptr)
-                                face_ptr += 2
-                                indices.append(idx)
-
+                        index_type = "I" if face_count > 65535 else "H"
+                        indices = list(
+                            struct.unpack_from(f"<{face_count}{index_type}", data, face_ptr)
+                        )
                         tri.indices = indices
-
-                        for face_start in range(0, len(indices), 3):
-                            if face_start + 2 < len(indices):
-                                sub.faces.append(
-                                    (
-                                        indices[face_start],
-                                        indices[face_start + 1],
-                                        indices[face_start + 2],
-                                    )
-                                )
+                        sub.faces.extend(triangles(indices))
 
                         bone_names: list[str] = []
                         if bone_name_count > 0 and bone_name_table_rel != 0:

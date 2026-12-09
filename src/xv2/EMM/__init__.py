@@ -1,6 +1,5 @@
 from .EMM import (
     EMM_DEFAULT_HEADER_SIZE,
-    EMM_DEFAULT_VERSION,
     EMMFile,
     EMMMaterial,
     EMMParameter,
@@ -11,7 +10,6 @@ from .EMM import (
 
 __all__ = [
     "EMM_DEFAULT_HEADER_SIZE",
-    "EMM_DEFAULT_VERSION",
     "EMMFile",
     "EMMMaterial",
     "EMMParameter",

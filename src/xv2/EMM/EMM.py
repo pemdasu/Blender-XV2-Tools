@@ -3,9 +3,10 @@ from __future__ import annotations
 import os
 import struct
 from dataclasses import dataclass
+from pathlib import Path
 
-from ...utils.binary import f32, i16, i32, u32
-from ..consts import EMM_SIGNATURE
+from ...utils.binary import f32, i16, i32, read_fixed_cstring, u16, u32
+from ..consts import EMM_SIGNATURE, ENDIAN_MARKER
 
 
 @dataclass
@@ -31,7 +32,6 @@ class EMMFile:
     extra_data: tuple[int, ...] | None = None
 
 
-EMM_DEFAULT_VERSION = 0x92C0
 EMM_DEFAULT_HEADER_SIZE = 32
 EMM_EXTRA_DATA_COUNT = 17
 EMM_PARAM_SIZE = 40
@@ -40,15 +40,10 @@ EMM_TYPE_BOOL = 1
 EMM_TYPE_FLOAT2 = 65536
 
 
-def _read_cstr(data: bytes, offset: int, length: int) -> str:
-    raw = data[offset : offset + length]
-    return raw.split(b"\x00", 1)[0].decode("ascii", "ignore")
-
-
 def _parse_parameters(data: bytes, offset: int, count: int) -> list[EMMParameter]:
     params: list[EMMParameter] = []
     for _ in range(count):
-        name = _read_cstr(data, offset + 0, 32)
+        name = read_fixed_cstring(data, offset + 0, 32, "ascii")
         ptype = i32(data, offset + 32)
         if ptype in (EMM_TYPE_FLOAT, EMM_TYPE_FLOAT2):
             value = str(f32(data, offset + 36))
@@ -63,8 +58,7 @@ def _parse_parameters(data: bytes, offset: int, count: int) -> list[EMMParameter
 
 
 def parse_emm(path: str) -> EMMFile:
-    with open(path, "rb") as f:
-        data = f.read()
+    data = Path(path).read_bytes()
 
     if len(data) < 16 or u32(data, 0) != EMM_SIGNATURE:
         raise ValueError("Invalid EMM signature")
@@ -81,16 +75,17 @@ def parse_emm(path: str) -> EMMFile:
         if entry_rel == 0:
             raise ValueError(f"{os.path.basename(path)} has an empty material slot.")
         mat_off = entry_rel + header_size
-        name = _read_cstr(data, mat_off + 0, 32)
-        shader = _read_cstr(data, mat_off + 32, 32)
+        name = read_fixed_cstring(data, mat_off + 0, 32, "ascii")
+        shader = read_fixed_cstring(data, mat_off + 32, 32, "ascii")
         param_count = i16(data, mat_off + 64)
-        i_66 = int.from_bytes(data[mat_off + 66 : mat_off + 68], "little")
+        i_66 = u16(data, mat_off + 66)
         params = _parse_parameters(data, mat_off + 68, param_count)
         materials.append(EMMMaterial(name=name, shader=shader, params=params, i_66=i_66))
 
     extra_offset = u32(data, 16) if header_size >= 32 else 0
     extra_data = None
-    if extra_offset:
+    # Some modded files point this offset at the end of the file and hold no extra data.
+    if extra_offset and extra_offset + 4 * EMM_EXTRA_DATA_COUNT <= len(data):
         extra_data = struct.unpack_from(f"<{EMM_EXTRA_DATA_COUNT}i", data, extra_offset)
     return EMMFile(
         version=i32(data, 8),
@@ -119,7 +114,7 @@ def _pack_name(text: str, field: str) -> bytes:
 
 
 def build_emm_bytes(emm: EMMFile) -> bytes:
-    out = bytearray(b"#EMM\xfe\xff")
+    out = bytearray(struct.pack("<IH", EMM_SIGNATURE, ENDIAN_MARKER))
     out += struct.pack("<hiI", emm.header_size, emm.version, emm.header_size)
     out += bytes(emm.header_size - len(out))
     out += struct.pack("<I", len(emm.materials))
@@ -152,19 +147,5 @@ def build_emm_bytes(emm: EMMFile) -> bytes:
 def locate_emm(path: str) -> str | None:
     base_dir = os.path.dirname(path)
     stem, _ext = os.path.splitext(os.path.basename(path))
-    for cand in (os.path.join(base_dir, f"{stem}.emm"),):
-        if os.path.isfile(cand):
-            return cand
-    return None
-
-
-__all__ = [
-    "EMM_DEFAULT_HEADER_SIZE",
-    "EMM_DEFAULT_VERSION",
-    "EMMFile",
-    "EMMMaterial",
-    "EMMParameter",
-    "build_emm_bytes",
-    "locate_emm",
-    "parse_emm",
-]
+    candidate = os.path.join(base_dir, f"{stem}.emm")
+    return candidate if os.path.isfile(candidate) else None

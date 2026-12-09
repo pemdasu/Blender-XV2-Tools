@@ -3,52 +3,87 @@ import math
 import os
 from collections.abc import Callable
 from functools import cache
-from pathlib import Path
 
 import bpy
 import mathutils
 
-from ...ui import sampler_defs_to_collection
-from ...utils import remove_unused_vertex_groups
+from ...utils import remove_unused_vertex_groups, set_standard_view
 from ...utils.blender_compat import (
     clear_custom_split_normals,
-    merge_selected_by_distance,
     set_custom_split_normals,
 )
 from ..consts import AUTO_SMOOTH_ANGLE_DEGREES
 from ..EMB import (
-    _extract_dyt_lines,
+    default_entry_name,
+    dyt_emb_paths,
     emb_stem_from_path,
+    extract_dyt_lines,
     load_emb_image,
     locate_emb_files,
     read_emb,
+    stem_and_chara_code,
 )
 from ..EMM import locate_emm, parse_emm
-from ..ESK import ESK_File, build_armature, parse_esk, store_esk_header
-from ..NSK.importer import _to_float
-from ..NSK.importer import (
-    apply_nsk_placeholder_material as _apply_nsk_placeholder_material,
+from ..ESK import (
+    ESK_File,
+    build_armature,
+    esk_armature_name,
+    finish_esk_armature,
+    parse_esk,
 )
-from ..NSK.importer import (
-    emd_has_any_triangle_bones as _emd_has_any_triangle_bones,
+from ..ESK.ESK import bone_world_matrix
+from .EMD import VERTEX_BLENDWEIGHT, EMD_File, EMD_Submesh, parse_emd
+from .eye_iris import add_iris_drivers
+from .material_sync import (
+    COLOR_LAYER,
+    DUAL_SAMPLER_NODE,
+    DYT_DUAL_NODE,
+    DYT_MAIN_NODE,
+    DYT_OWR_NODE,
+    DYT_RIM_NODE,
+    DYT_SPEC_NODE,
+    EMB_SAMPLER_NODE,
+    MSK_SAMPLER_NODE,
+    SCROLL_SHADER,
+    UV_MAP,
+    UV_MAP_2,
+    VFX_SAMPLER1_NODE,
+    apply_emm_params,
+    apply_sampler_settings,
+    is_vfx_shader,
+    main_sampler_slot,
+    sampler_defs_to_collection,
+    sync_paused,
+    uses_light_mask,
 )
-from ..NSK.importer import (
-    find_armature_bone as _find_armature_bone,
+from .shader_blend import (
+    apply_nsk_placeholder_material,
+    load_cached_template,
+    load_from_shader_blend,
+    to_float,
 )
-from ..NSK.importer import (
-    get_esk_world_matrix_by_bone_name as _get_esk_world_matrix_by_bone_name,
-)
-from ..NSK.importer import (
-    resolve_source_behavior as _resolve_source_behavior,
-)
-from ..NSK.importer import (
-    submesh_has_blend_weights as _submesh_has_blend_weights,
-)
-from .EMD import EMD_File, EMD_Submesh, parse_emd
-from .material_sync import apply_emm_params, apply_sampler_settings, sync_paused
-from .vfx_shader import VFX_SAMPLER1_NODE, VFX_TEMPLATE, build_vfx_material, is_vfx_shader
+from .vfx_shader import VFX_TEMPLATE, build_vfx_material
 
 _BIND_SCALE_EPS = 1e-3
+
+
+def _esk_world_matrix(esk: ESK_File | None, bone_name: str) -> mathutils.Matrix | None:
+    if esk is None or not bone_name:
+        return None
+    bone_index = esk.index_by_name().get(bone_name)
+    if bone_index is None:
+        return None
+    return bone_world_matrix(esk.bones, bone_index, {})
+
+
+def _emd_has_any_triangle_bones(emd: EMD_File) -> bool:
+    return any(
+        tri_group.bone_names
+        for model in emd.models
+        for mesh in model.meshes
+        for sub in mesh.submeshes
+        for tri_group in sub.triangle_groups
+    )
 
 
 def _grow_tiny_mesh(obj: bpy.types.Object, arm_obj: bpy.types.Object, esk: ESK_File) -> None:
@@ -150,20 +185,39 @@ def _grow_tiny_mesh(obj: bpy.types.Object, arm_obj: bpy.types.Object, esk: ESK_F
         item.scale = bind
 
 
-def bind_weights(
-    obj: bpy.types.Object,
-    sub: EMD_Submesh,
-    arm_obj: bpy.types.Object,
-    esk: ESK_File,
-):
-    vgroups_by_name: dict[str, bpy.types.VertexGroup] = {}
+def _bone_vertex_groups(obj: bpy.types.Object, esk: ESK_File) -> dict[str, bpy.types.VertexGroup]:
+    groups: dict[str, bpy.types.VertexGroup] = {}
     for bone in esk.bones[1:]:
         if not bone.name:
             continue
         vertex_group = obj.vertex_groups.get(bone.name)
         if vertex_group is None:
             vertex_group = obj.vertex_groups.new(name=bone.name)
-        vgroups_by_name[bone.name] = vertex_group
+        groups[bone.name] = vertex_group
+    return groups
+
+
+def _normalized_weights(vertex) -> list[float]:
+    total_weight = sum(vertex.bone_weights)
+    if total_weight > 1e-6:
+        return [weight_value / total_weight for weight_value in vertex.bone_weights]
+    return list(vertex.bone_weights)
+
+
+def _add_armature_modifier(obj: bpy.types.Object, arm_obj: bpy.types.Object) -> None:
+    modifier = obj.modifiers.new(name="Armature", type="ARMATURE")
+    modifier.object = arm_obj
+    modifier.show_in_editmode = True
+    modifier.show_on_cage = True
+
+
+def bind_weights(
+    obj: bpy.types.Object,
+    sub: EMD_Submesh,
+    arm_obj: bpy.types.Object,
+    esk: ESK_File,
+):
+    vgroups_by_name = _bone_vertex_groups(obj, esk)
 
     has_palettes = bool(getattr(sub, "triangle_groups", None)) and any(
         triangle_group.bone_names for triangle_group in sub.triangle_groups
@@ -180,12 +234,7 @@ def bind_weights(
 
             for vertex_index in triangle_group.indices:
                 vertex = sub.vertices[vertex_index]
-
-                total_weight = sum(vertex.bone_weights)
-                if total_weight > 1e-6:
-                    weights = [weight_value / total_weight for weight_value in vertex.bone_weights]
-                else:
-                    weights = list(vertex.bone_weights)
+                weights = _normalized_weights(vertex)
 
                 for weight_index in range(4):
                     weight_value = weights[weight_index]
@@ -203,11 +252,7 @@ def bind_weights(
                             )
     else:
         for vertex_index, vertex in enumerate(sub.vertices):
-            total_weight = sum(vertex.bone_weights)
-            if total_weight > 1e-6:
-                weights = [weight_value / total_weight for weight_value in vertex.bone_weights]
-            else:
-                weights = list(vertex.bone_weights)
+            weights = _normalized_weights(vertex)
 
             for weight_index in range(4):
                 weight_value = weights[weight_index]
@@ -230,44 +275,22 @@ def bind_weights(
                         "REPLACE",
                     )
 
-    modifier = obj.modifiers.new(name="Armature", type="ARMATURE")
-    modifier.object = arm_obj
-    modifier.show_in_editmode = True
-    modifier.show_on_cage = True
+    _add_armature_modifier(obj, arm_obj)
 
 
 @cache
-def _get_shader_template(template_name: str = "shader") -> bpy.types.Material | None:
-    # importer.py -> src/xv2/EMD -> parents[2] == src; shader in src/shader/shader.blend
-    blend_path = Path(__file__).resolve().parents[2] / "shader" / "shader.blend"
-    if not blend_path.is_file():
-        return None
-    try:
-        loaded = []
-        with bpy.data.libraries.load(str(blend_path), link=False) as (data_from, data_to):
-            if template_name in data_from.materials:
-                data_to.materials = [template_name]
-                loaded = list(data_to.materials)
-        if loaded:
-            mat = loaded[0]
-            if isinstance(mat, str):
-                mat = bpy.data.materials.get(mat)
-            return mat
-    except (OSError, RuntimeError, ReferenceError, ValueError) as exc:
-        print("Failed to load shader template:", exc)
-    return None
+def _get_shader_template(template_name: str) -> bpy.types.Material | None:
+    return load_from_shader_blend("shader.blend", "materials", template_name)
 
 
 def _make_shader_material(
     name: str,
-    template_name: str | None = None,
-    reuse_materials: bool = True,
+    template_name: str,
+    reuse_materials: bool,
 ) -> bpy.types.Material:
     material_name = name or "EMD_Material"
-    if not template_name:
-        template_name = "eye_shader" if name and name.lower().startswith("eye_") else "shader"
 
-    # Reuse existing material when enabled to avoid Blender auto-suffixes.
+    # If enabled, reuse an existing material, so Blender adds no name suffix.
     existing = bpy.data.materials.get(material_name)
     if (
         reuse_materials
@@ -282,15 +305,7 @@ def _make_shader_material(
         mat.xv2_material.shader_template = template_name
         return mat
 
-    template = _get_shader_template(template_name)
-    # If the cached template was removed, refresh the cache and try again.
-    try:
-        missing = (template is None) or (template.name not in bpy.data.materials)
-    except ReferenceError:
-        missing = True
-    if missing:
-        _get_shader_template.cache_clear()
-        template = _get_shader_template(template_name)
+    template = load_cached_template(_get_shader_template, template_name, bpy.data.materials)
     if template:
         try:
             mat = template.copy()
@@ -314,14 +329,13 @@ def _make_shader_material(
 
 def _resolve_shader_template(
     submesh_name: str,
-    source_format: str = "EMD",
     emm_shader: str | None = None,
     force_shader_template: str | None = None,
 ) -> str:
     shader_name = (emm_shader or "").strip().upper()
     if shader_name.startswith("TOON_UNIF") and shader_name.endswith("_OWR"):
         return "unif_env_owr_shader" if "UNIF_ENV" in shader_name else "owr_shader"
-    if shader_name == "TOON_UNIF_SCROLL":
+    if shader_name == SCROLL_SHADER:
         return "scroll_shader"
     if force_shader_template:
         return force_shader_template
@@ -329,10 +343,6 @@ def _resolve_shader_template(
         return "unif_env_shader"
     if is_vfx_shader(shader_name):
         return VFX_TEMPLATE
-    format_tag = (source_format or "EMD").strip().upper()
-    # Hook for format-specific shader defaults.
-    if format_tag == "NSK":
-        return "shader"
     return "eye_shader" if submesh_name and submesh_name.lower().startswith("eye_") else "shader"
 
 
@@ -344,24 +354,13 @@ def bind_weights_built(
     built_source_indices: list[int],
     built_palette_groups: list[object | None],
 ):
-    vgroups_by_name: dict[str, bpy.types.VertexGroup] = {}
-    for bone in esk.bones[1:]:
-        if not bone.name:
-            continue
-        vg = obj.vertex_groups.get(bone.name) or obj.vertex_groups.new(name=bone.name)
-        vgroups_by_name[bone.name] = vg
+    vgroups_by_name = _bone_vertex_groups(obj, esk)
 
     for v_idx, src_idx in enumerate(built_source_indices):
         if src_idx < 0 or src_idx >= len(sub.vertices):
             continue
         vertex = sub.vertices[src_idx]
-
-        total_weight = sum(vertex.bone_weights)
-        weights = (
-            [w / total_weight for w in vertex.bone_weights]
-            if total_weight > 1e-6
-            else list(vertex.bone_weights)
-        )
+        weights = _normalized_weights(vertex)
 
         tri_group = built_palette_groups[v_idx]
         palette_names = tri_group.bone_names if tri_group else None
@@ -390,22 +389,17 @@ def bind_weights_built(
                 vgroups_by_name[bone_name] = vg
             vg.add([v_idx], float(weight_value), "REPLACE")
 
-    modifier = obj.modifiers.new(name="Armature", type="ARMATURE")
-    modifier.object = arm_obj
-    modifier.show_in_editmode = True
-    modifier.show_on_cage = True
+    _add_armature_modifier(obj, arm_obj)
 
 
 def create_material(
     submesh_name: str,
-    source_format: str = "EMD",
     emm_shader: str | None = None,
     force_shader_template: str | None = None,
     reuse_materials: bool = True,
 ) -> bpy.types.Material:
     template_name = _resolve_shader_template(
         submesh_name=submesh_name,
-        source_format=source_format,
         emm_shader=emm_shader,
         force_shader_template=force_shader_template,
     )
@@ -434,7 +428,7 @@ def _image_from_sampler(
     if entry_name.endswith(".dyt") or ".dyt." in entry_name:
         if warn:
             warn(
-                f"Skipping DYT source texture '{entry.name or f'DATA{entry.index:03d}.dds'}' "
+                f"Skipping DYT source texture '{entry.name or default_entry_name(entry.index)}' "
                 f"from '{os.path.basename(emb_main.path)}'."
             )
         return None
@@ -465,33 +459,28 @@ def _apply_shader_material(
 
     nodes = mat.node_tree.nodes
 
-    # Apply sampler textures
-    emb_node = nodes.get("XV2_EMB_SAMPLER")
-    dual_node = nodes.get("XV2_DUAL_EMB_SAMPLER")
-    msk_node = nodes.get("XV2_MSK_EMB_SAMPLER")
+    emb_node = nodes.get(EMB_SAMPLER_NODE)
+    dual_node = nodes.get(DUAL_SAMPLER_NODE)
+    msk_node = nodes.get(MSK_SAMPLER_NODE)
     dual_toggle = nodes.get("XV2_DUAL_EMB_TOGGLE")
     msk_toggle = nodes.get("XV2_MSK_EMB_TOGGLE")
     shader_name = (getattr(emm_info, "shader", "") or "").upper()
     params = {param.name: param.value for param in emm_info.params} if emm_info else {}
-    apply_emm_params(mat, shader_name, params, sampler_defs, warn=warn)
     use_unif_env = "UNIF_ENV" in shader_name
     use_toon_uniffx = "TOON_UNIFFX" in shader_name
     toon_uniffx_dyt_entry = None
 
-    main_sampler_index = 0
-    if use_toon_uniffx and sampler_defs:
-        if len(sampler_defs) > 1:
-            # TOON_UNIFfx usually keeps DYT in sampler slot 0 and diffuse in slot 1.
-            main_sampler_index = 1
-        if emb_main is not None:
-            dyt_tex_index = int(sampler_defs[0].texture_index)
-            if 0 <= dyt_tex_index < len(emb_main.entries):
-                toon_uniffx_dyt_entry = emb_main.entries[dyt_tex_index]
-            elif warn:
-                warn(
-                    f"TOON_UNIFfx DYT sampler index {dyt_tex_index} is out of range for "
-                    f"'{os.path.basename(emb_main.path)}'."
-                )
+    main_sampler_index = main_sampler_slot(shader_name, sampler_defs)
+    # TOON_UNIFfx keeps its DYT texture in sampler slot 0.
+    if use_toon_uniffx and sampler_defs and emb_main is not None:
+        dyt_tex_index = int(sampler_defs[0].texture_index)
+        if 0 <= dyt_tex_index < len(emb_main.entries):
+            toon_uniffx_dyt_entry = emb_main.entries[dyt_tex_index]
+        elif warn:
+            warn(
+                f"TOON_UNIFfx DYT sampler index {dyt_tex_index} is out of range for "
+                f"'{os.path.basename(emb_main.path)}'."
+            )
 
     main_img = _image_from_sampler(sampler_defs, main_sampler_index, emb_main, warn=warn)
     dual_img = _image_from_sampler(sampler_defs, 2, emb_main, warn=warn)
@@ -523,18 +512,18 @@ def _apply_shader_material(
     if dual_toggle and hasattr(dual_toggle, "inputs"):
         with contextlib.suppress(TypeError, ValueError, AttributeError, KeyError):
             dual_toggle.inputs[0].default_value = 1.0 if use_dual else 0.0
-    use_msk = dual_img is not None and emm_info and "MSK" in (emm_info.shader or "")
+    use_msk = dual_img is not None and uses_light_mask(shader_name)
     if msk_node and dual_img and use_msk:
         _configure_image(msk_node, dual_img, is_dyt=False)
     if msk_toggle and hasattr(msk_toggle, "inputs"):
         with contextlib.suppress(TypeError, ValueError, AttributeError, KeyError):
             msk_toggle.inputs[0].default_value = 1.0 if use_msk else 0.0
 
-    # Apply DYT lines based on MatScale1X (default 0)
-    mat_scale = int(round(_to_float(params.get("MatScale1X"))))
+    # MatScale1X picks the DYT block. The game uses (1, 1, 1, 1) for a missing MatScale1.
+    mat_scale = int(round(to_float(params.get("MatScale1X", "1"))))
 
     def _apply_dyt_entry(dyt_entry, source_emb_path: str) -> None:
-        base_name = os.path.splitext(dyt_entry.name or f"DATA{dyt_entry.index:03d}.dds")[0]
+        base_name = os.path.splitext(dyt_entry.name or default_entry_name(dyt_entry.index))[0]
         dyt_image = load_emb_image(
             dyt_entry,
             source_emb_path,
@@ -545,11 +534,12 @@ def _apply_shader_material(
             return
 
         block_idx = max(0, mat_scale)
-        lines = _extract_dyt_lines(
+        lines = extract_dyt_lines(
             dyt_image,
             f"{emb_stem_from_path(source_emb_path)}_toon",
             block_index=block_idx,
             source_token=dyt_image.xv2_image.source_token,
+            entry_index=dyt_entry.index,
         )
         primary = lines.get("p") or next(iter(lines.values()), None)
         rim = lines.get("r")
@@ -557,18 +547,18 @@ def _apply_shader_material(
         secondary = lines.get("d")
 
         assign_map = {
-            "XV2_DYT_MAIN": primary,
-            "XV2_DYT_RIM": rim,
-            "XV2_DYT_SPEC": spec,
-            "XV2_DYT_DUAL": secondary,
-            "XV2_DYT_OWR": secondary,
+            DYT_MAIN_NODE: primary,
+            DYT_RIM_NODE: rim,
+            DYT_SPEC_NODE: spec,
+            DYT_DUAL_NODE: secondary,
+            DYT_OWR_NODE: secondary,
         }
         for node_name, img_obj in assign_map.items():
             node = nodes.get(node_name)
             if node and img_obj:
                 _configure_image(node, img_obj, is_dyt=True)
 
-        # Keep only extracted DYT line images in the blend file.
+        # Keep only the extracted DYT line images in the blend file.
         _remove_image(dyt_image)
 
     if use_toon_uniffx and toon_uniffx_dyt_entry is not None and emb_main is not None:
@@ -593,6 +583,9 @@ def _apply_shader_material(
         else:
             _apply_dyt_entry(dyt_entries[selected_idx], emb_dyt.path)
 
+    # The eye variants read the DYT lines, so set the params after the images.
+    apply_emm_params(mat, shader_name, params, sampler_defs, warn=warn)
+
 
 def _validate_face_indices(
     i0: int,
@@ -602,21 +595,79 @@ def _validate_face_indices(
     strict_face_indices: bool,
     max_index: int,
 ) -> list[int] | None:
+    face_indices = [i0, i1, i2]
     if strict_face_indices:
-        if i0 < 0 or i0 > max_index or i1 < 0 or i1 > max_index or i2 < 0 or i2 > max_index:
+        if any(not 0 <= index <= max_index for index in face_indices):
             return None
-        face_indices = [i0, i1, i2]
     else:
-        face_indices = [
-            max(0, min(i0, max_index)),
-            max(0, min(i1, max_index)),
-            max(0, min(i2, max_index)),
-        ]
+        face_indices = [max(0, min(index, max_index)) for index in face_indices]
+    return face_indices if len(set(face_indices)) == 3 else None
 
-    if face_indices[0] in (face_indices[1], face_indices[2]) or face_indices[1] == face_indices[2]:
-        return None
 
-    return face_indices
+def _iter_faces(sub: EMD_Submesh):
+    if sub.triangle_groups:
+        for tri_group in sub.triangle_groups:
+            index_iter = iter(tri_group.indices)
+            for face in zip(index_iter, index_iter, index_iter, strict=False):
+                yield face, tri_group
+    else:
+        for face in sub.faces:
+            if len(face) >= 3:
+                yield face[:3], None
+
+
+def _fill_corner_layer(mesh: bpy.types.Mesh, layer_data, attr: str, values: list) -> None:
+    if len(values) == len(mesh.loops):
+        for loop_index, value in enumerate(values):
+            setattr(layer_data[loop_index], attr, value)
+        return
+    for loop in mesh.loops:
+        if 0 <= loop.vertex_index < len(values):
+            setattr(layer_data[loop.index], attr, values[loop.vertex_index])
+
+
+def _merge_and_quad(
+    mesh: bpy.types.Mesh, merge_by_distance: bool, merge_distance: float, tris_to_quads: bool
+) -> None:
+    if merge_by_distance:
+        effective_distance = _clamp_merge_distance(mesh, merge_distance)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.mesh.remove_doubles(threshold=effective_distance, use_sharp_edge_from_normals=True)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    if tris_to_quads:
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.mesh.tris_convert_to_quads(
+            uvs=True,
+            vcols=True,
+            materials=True,
+            seam=True,
+            sharp=True,
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def _setup_esk_armature(
+    arm_obj: bpy.types.Object | None,
+    esk: ESK_File,
+    header_path: str,
+    stem: str,
+    is_nsk: bool,
+    preserve_bone_axes: bool,
+) -> bpy.types.Object:
+    arm_name = esk_armature_name(esk)
+    if not arm_obj:
+        arm_obj = build_armature(esk, arm_name, preserve_bone_axes=preserve_bone_axes)
+    if is_nsk:
+        arm_obj.name = stem or arm_name
+        arm_obj.xv2_armature.nsk_root_name = arm_name
+        arm_obj.xv2_armature.nsk_name = stem or ""
+    else:
+        arm_obj.name = arm_name
+    finish_esk_armature(arm_obj, esk, header_path)
+    return arm_obj
 
 
 MERGE_DISTANCE_MIN_EDGE_RATIO = 0.5
@@ -643,7 +694,6 @@ def import_emd(
     path: str,
     esk_override: str = "",
     import_normals: bool = False,
-    import_tangents: bool = False,
     merge_by_distance: bool = False,
     merge_distance: float = 0.0001,
     tris_to_quads: bool = False,
@@ -657,11 +707,11 @@ def import_emd(
     preloaded_esk: ESK_File | None = None,
     source_format: str = "EMD",
     preserve_bone_axes: bool = False,
-    disable_dyt: bool = False,
     force_shader_template: str | None = None,
     reuse_materials: bool = True,
     emb_override: str = "",
     emm_override: str = "",
+    dyt_override: str = "",
 ):
     warned_messages: set[str] = set()
 
@@ -674,16 +724,15 @@ def import_emd(
         else:
             print("Warning:", message)
 
-    source_tag, source_behavior = _resolve_source_behavior(source_format)
-    if source_behavior.disable_dyt_default:
-        disable_dyt = True
-    if source_behavior.preserve_structure_default:
+    is_nsk = source_format == "NSK"
+    disable_dyt = is_nsk
+    if is_nsk:
         preserve_structure = True
 
     emd: EMD_File = preloaded_emd if preloaded_emd is not None else parse_emd(path)
-    nsk_has_bones_entries = source_tag == "NSK" and _emd_has_any_triangle_bones(emd)
-    nsk_use_rigid_model_placement = source_tag == "NSK" and not nsk_has_bones_entries
-    use_linked_model_placement = source_tag == "EMO"
+    nsk_has_bones_entries = is_nsk and _emd_has_any_triangle_bones(emd)
+    nsk_use_rigid_model_placement = is_nsk and not nsk_has_bones_entries
+    is_emo = source_format == "EMO"
     emb_main = None
     emb_dyt = None
     emb_override_path = (emb_override or "").strip()
@@ -696,15 +745,8 @@ def import_emd(
                     "Falling back to default EMB lookup."
                 )
             elif not disable_dyt:
-                emb_dyt_candidates = [
-                    f"{os.path.splitext(emb_override_path)[0]}_dyt.emb",
-                    f"{os.path.splitext(emb_override_path)[0]}.dyt.emb",
-                ]
-                for candidate in emb_dyt_candidates:
-                    if os.path.isfile(candidate):
-                        emb_dyt = read_emb(candidate)
-                        if emb_dyt is not None:
-                            break
+                dyt_paths = dyt_emb_paths(os.path.splitext(emb_override_path)[0])
+                emb_dyt = next(filter(None, map(read_emb, dyt_paths)), None)
         else:
             _warn_once(
                 f"EMB override was not found: '{emb_override_path}'. "
@@ -713,6 +755,11 @@ def import_emd(
 
     if emb_main is None:
         emb_main, emb_dyt = locate_emb_files(path)
+    if dyt_override and not disable_dyt:
+        if os.path.isfile(dyt_override):
+            emb_dyt = read_emb(dyt_override)
+        else:
+            _warn_once(f"DYT override was not found: '{dyt_override}'.")
 
     if disable_dyt and emb_dyt is not None:
         _warn_once("DYT textures are disabled for this import format; skipping DYT lookup.")
@@ -738,11 +785,7 @@ def import_emd(
     emm_index_by_name = {mat.name.lower(): index for index, mat in enumerate(emm_materials)}
 
     folder = os.path.dirname(path)
-    base = os.path.basename(path)
-    stem, _ext = os.path.splitext(base)
-    parts = stem.split("_")
-
-    char_code = parts[0] if parts else stem
+    stem, char_code = stem_and_chara_code(path)
 
     stem_esk = os.path.join(folder, f"{stem}.esk")
     preferred_esk = os.path.join(folder, f"{char_code}_000.esk")
@@ -755,19 +798,7 @@ def import_emd(
     arm_obj = shared_armature
 
     if esk is not None:
-        arm_name = esk.bones[0].name if esk.bones else "Armature"
-        if not arm_obj:
-            arm_obj = build_armature(esk, arm_name, preserve_bone_axes=preserve_bone_axes)
-        if source_tag == "NSK":
-            arm_obj.name = stem or arm_name
-            arm_obj.xv2_armature.nsk_root_name = arm_name
-            arm_obj.xv2_armature.nsk_name = stem or ""
-        else:
-            arm_obj.name = arm_name
-        store_esk_header(arm_obj, esk, path)
-        arm_obj.rotation_euler[0] = math.radians(90.0)
-        if arm_obj.data:
-            arm_obj.data.display_type = "STICK"
+        arm_obj = _setup_esk_armature(arm_obj, esk, path, stem, is_nsk, preserve_bone_axes)
     else:
         if esk_override and os.path.exists(esk_override):
             esk_path = esk_override
@@ -780,19 +811,9 @@ def import_emd(
         if os.path.exists(esk_path):
             try:
                 esk = parse_esk(esk_path)
-                arm_name = esk.bones[0].name if esk.bones else "Armature"
-                if not arm_obj:
-                    arm_obj = build_armature(esk, arm_name, preserve_bone_axes=preserve_bone_axes)
-                if source_tag == "NSK":
-                    arm_obj.name = stem or arm_name
-                    arm_obj.xv2_armature.nsk_root_name = arm_name
-                    arm_obj.xv2_armature.nsk_name = stem or ""
-                else:
-                    arm_obj.name = arm_name
-                store_esk_header(arm_obj, esk, esk_path)
-                arm_obj.rotation_euler[0] = math.radians(90.0)
-                if arm_obj.data:
-                    arm_obj.data.display_type = "STICK"
+                arm_obj = _setup_esk_armature(
+                    arm_obj, esk, esk_path, stem, is_nsk, preserve_bone_axes
+                )
             except (OSError, ValueError, RuntimeError, TypeError) as error:
                 print("Failed to load ESK:", error)
 
@@ -802,30 +823,26 @@ def import_emd(
     for model in emd.models:
         model_bone_name = (model.name or "").strip()
         model_bone = (
-            _find_armature_bone(arm_obj, model_bone_name) if source_tag in {"NSK", "EMO"} else None
+            arm_obj.data.bones.get(model_bone_name)
+            if (is_nsk or is_emo) and arm_obj and model_bone_name
+            else None
         )
         model_has_named_bone = bool(model_bone_name and model_bone is not None)
         model_world_matrix = (
-            _get_esk_world_matrix_by_bone_name(esk, model_bone_name)
-            if model_has_named_bone
-            else None
+            _esk_world_matrix(esk, model_bone_name) if model_has_named_bone else None
         )
         model_parent = None
         if preserve_structure:
-            # Empty to represent the EMD model
             model_empty_name = f"{model.name}_model" if model.name else "EMD_Model"
             model_parent = bpy.data.objects.new(model_empty_name, None)
             bpy.context.collection.objects.link(model_parent)
-            if (
-                nsk_use_rigid_model_placement or use_linked_model_placement
-            ) and model_has_named_bone:
+            if (nsk_use_rigid_model_placement or is_emo) and model_has_named_bone:
                 if arm_obj:
                     model_parent.parent = arm_obj
                 if model_world_matrix is not None:
-                    # Use raw skeleton placement so linked rigid parts match source data.
+                    # Use the raw skeleton placement, so linked rigid parts match the source data.
                     model_parent.matrix_local = model_world_matrix
                 else:
-                    # Fallback when matrix lookup fails.
                     model_parent.location = model_bone.head_local.copy()
             elif arm_obj:
                 model_parent.parent = arm_obj
@@ -834,7 +851,6 @@ def import_emd(
         for mesh in model.meshes:
             mesh_parent = None
             if preserve_structure:
-                # Empty to represent the EMD mesh
                 mesh_empty_name = f"{mesh.name}_mesh" if mesh.name else "EMD_Mesh"
                 mesh_parent = bpy.data.objects.new(mesh_empty_name, None)
                 bpy.context.collection.objects.link(mesh_parent)
@@ -854,136 +870,59 @@ def import_emd(
                 else:
                     submesh_object_name = sub.name or "EMD_Mesh"
 
-                # Create mesh + object
                 me = bpy.data.meshes.new(submesh_object_name)
                 obj = bpy.data.objects.new(submesh_object_name, me)
                 bpy.context.collection.objects.link(obj)
 
-                # Parenting:
                 if preserve_structure and mesh in structure_parents:
                     obj.parent = structure_parents[mesh]
                 elif arm_obj:
                     obj.parent = arm_obj
-                    if use_linked_model_placement and model_world_matrix is not None:
+                    if is_emo and model_world_matrix is not None:
                         obj.matrix_local = model_world_matrix
 
                 max_index = len(sub.vertices) - 1
-                built_positions: list[tuple[float, float, float]] = []
-                built_normals: list[mathutils.Vector] = []
-                built_uvs: list[tuple[float, float]] = []
-                built_uv2s: list[tuple[float, float]] = []
-                built_colors: list[tuple[float, float, float, float]] = []
                 built_faces: list[tuple[int, int, int]] = []
                 built_source_indices: list[int] = []
                 built_palette_groups: list[object | None] = []
-                has_blend_weights = _submesh_has_blend_weights(sub)
-                use_emd_weight_logic_for_submesh = (
-                    source_tag == "NSK" and nsk_has_bones_entries and has_blend_weights
-                )
-                use_indexed_geometry_for_submesh = (
-                    source_behavior.use_indexed_geometry and not use_emd_weight_logic_for_submesh
-                )
-                strict_face_indices = source_behavior.strict_face_indices
-                per_vertex_palette_groups: list[object | None] = [None] * max(0, len(sub.vertices))
+                has_blend_weights = bool(sub.vertex_flags & VERTEX_BLENDWEIGHT)
+                use_emd_weight_logic_for_submesh = nsk_has_bones_entries and has_blend_weights
+                use_indexed_geometry_for_submesh = is_nsk and not use_emd_weight_logic_for_submesh
+                per_vertex_palette_groups: list[object | None] = [None] * len(sub.vertices)
 
                 if use_indexed_geometry_for_submesh:
-                    built_positions = [vertex.pos for vertex in sub.vertices]
-                    built_normals = [mathutils.Vector(vertex.normal) for vertex in sub.vertices]
-                    built_uvs = [vertex.uv for vertex in sub.vertices]
-                    built_uv2s = [vertex.uv2 for vertex in sub.vertices]
-                    built_colors = [vertex.color for vertex in sub.vertices]
                     built_source_indices = list(range(len(sub.vertices)))
-
-                    if getattr(sub, "triangle_groups", None):
-                        for tri_group in sub.triangle_groups:
-                            indices = getattr(tri_group, "indices", [])
-                            for i in range(0, len(indices), 3):
-                                if i + 2 >= len(indices):
-                                    continue
-                                face_idxs = _validate_face_indices(
-                                    int(indices[i]),
-                                    int(indices[i + 1]),
-                                    int(indices[i + 2]),
-                                    strict_face_indices=strict_face_indices,
-                                    max_index=max_index,
-                                )
-                                if face_idxs is None:
-                                    continue
-                                built_faces.append(tuple(face_idxs))
-                                for src_idx in face_idxs:
-                                    if per_vertex_palette_groups[src_idx] is None:
-                                        per_vertex_palette_groups[src_idx] = tri_group
+                for face, tri_group in _iter_faces(sub):
+                    face_idxs = _validate_face_indices(
+                        *face,
+                        strict_face_indices=is_nsk,
+                        max_index=max_index,
+                    )
+                    if face_idxs is None:
+                        continue
+                    if use_indexed_geometry_for_submesh:
+                        built_faces.append(tuple(face_idxs))
+                        for src_idx in face_idxs:
+                            if per_vertex_palette_groups[src_idx] is None:
+                                per_vertex_palette_groups[src_idx] = tri_group
                     else:
-                        for face in sub.faces:
-                            if len(face) < 3:
-                                continue
-                            face_idxs = _validate_face_indices(
-                                int(face[0]),
-                                int(face[1]),
-                                int(face[2]),
-                                strict_face_indices=strict_face_indices,
-                                max_index=max_index,
-                            )
-                            if face_idxs is None:
-                                continue
-                            built_faces.append(tuple(face_idxs))
-
+                        start = len(built_source_indices)
+                        built_source_indices.extend(face_idxs)
+                        built_palette_groups += (tri_group,) * 3
+                        built_faces.append((start, start + 1, start + 2))
+                if use_indexed_geometry_for_submesh:
                     built_palette_groups = per_vertex_palette_groups
-                else:
-                    if getattr(sub, "triangle_groups", None):
-                        for tri_group in sub.triangle_groups:
-                            indices = getattr(tri_group, "indices", [])
-                            for i in range(0, len(indices), 3):
-                                if i + 2 >= len(indices):
-                                    continue
-                                face_idxs = _validate_face_indices(
-                                    int(indices[i]),
-                                    int(indices[i + 1]),
-                                    int(indices[i + 2]),
-                                    strict_face_indices=strict_face_indices,
-                                    max_index=max_index,
-                                )
-                                if face_idxs is None:
-                                    continue
-                                new_face: list[int] = []
-                                for src_idx in face_idxs:
-                                    v = sub.vertices[src_idx]
-                                    new_idx = len(built_positions)
-                                    built_positions.append(v.pos)
-                                    built_normals.append(mathutils.Vector(v.normal))
-                                    built_uvs.append(v.uv)
-                                    built_uv2s.append(v.uv2)
-                                    built_colors.append(v.color)
-                                    built_source_indices.append(src_idx)
-                                    built_palette_groups.append(tri_group)
-                                    new_face.append(new_idx)
-                                built_faces.append(tuple(new_face))
-                    else:
-                        for face in sub.faces:
-                            if len(face) < 3:
-                                continue
-                            face_idxs = _validate_face_indices(
-                                int(face[0]),
-                                int(face[1]),
-                                int(face[2]),
-                                strict_face_indices=strict_face_indices,
-                                max_index=max_index,
-                            )
-                            if face_idxs is None:
-                                continue
-                            new_face: list[int] = []
-                            for src_idx in face_idxs:
-                                v = sub.vertices[src_idx]
-                                new_idx = len(built_positions)
-                                built_positions.append(v.pos)
-                                built_normals.append(mathutils.Vector(v.normal))
-                                built_uvs.append(v.uv)
-                                built_uv2s.append(v.uv2)
-                                built_colors.append(v.color)
-                                built_source_indices.append(src_idx)
-                                built_palette_groups.append(None)
-                                new_face.append(new_idx)
-                            built_faces.append(tuple(new_face))
+
+                source_vertices = (
+                    sub.vertices
+                    if use_indexed_geometry_for_submesh
+                    else [sub.vertices[index] for index in built_source_indices]
+                )
+                built_positions = [vertex.pos for vertex in source_vertices]
+                built_normals = [mathutils.Vector(vertex.normal) for vertex in source_vertices]
+                built_uvs = [vertex.uv for vertex in source_vertices]
+                built_uv2s = [vertex.uv2 for vertex in source_vertices]
+                built_colors = [vertex.color for vertex in source_vertices]
 
                 if not built_faces:
                     print("No usable faces after rebuild, skipping:", sub.name)
@@ -1005,98 +944,54 @@ def import_emd(
                 if hasattr(me, "auto_smooth_angle"):
                     me.auto_smooth_angle = math.radians(AUTO_SMOOTH_ANGLE_DEGREES)
 
-                # UV Map 0
                 if any(uv != (0.0, 0.0) for uv in built_uvs):
-                    uv_layer = me.uv_layers.new(name="UVMap")
-                    if len(built_uvs) == len(me.loops):
-                        for loop_index, uv_val in enumerate(built_uvs):
-                            uv_layer.data[loop_index].uv = uv_val
-                    else:
-                        for loop in me.loops:
-                            if 0 <= loop.vertex_index < len(built_uvs):
-                                uv_layer.data[loop.index].uv = built_uvs[loop.vertex_index]
+                    uv_layer = me.uv_layers.new(name=UV_MAP)
+                    _fill_corner_layer(me, uv_layer.data, "uv", built_uvs)
 
-                # UV Map 1 (second UV set)
-                if any(uv2 != (0.0, 0.0) for uv2 in built_uv2s):
-                    uv2_layer = me.uv_layers.new(name="UVMap_2")
-                    if len(built_uv2s) == len(me.loops):
-                        for loop_index, uv_val in enumerate(built_uv2s):
-                            uv2_layer.data[loop_index].uv = uv_val
-                    else:
-                        for loop in me.loops:
-                            if 0 <= loop.vertex_index < len(built_uv2s):
-                                uv2_layer.data[loop.index].uv = built_uv2s[loop.vertex_index]
+                has_uv2_data = any(uv2 != (0.0, 0.0) for uv2 in built_uv2s)
+                if has_uv2_data:
+                    uv2_layer = me.uv_layers.new(name=UV_MAP_2)
+                    _fill_corner_layer(me, uv2_layer.data, "uv", built_uv2s)
 
-                # Vertex colors
                 # VFX materials read the Col layer, so EMO meshes always get one.
                 if built_positions and (
-                    source_tag == "EMO"
-                    or any(color != (1.0, 1.0, 1.0, 1.0) for color in built_colors)
+                    is_emo or any(color != (1.0, 1.0, 1.0, 1.0) for color in built_colors)
                 ):
                     col_layer = me.color_attributes.new(
-                        name="Col",
+                        name=COLOR_LAYER,
                         domain="CORNER",
                         type="FLOAT_COLOR",
                     )
-                    if len(built_colors) == len(me.loops):
-                        for loop_index, col_val in enumerate(built_colors):
-                            col_layer.data[loop_index].color = col_val
-                    else:
-                        for loop in me.loops:
-                            if 0 <= loop.vertex_index < len(built_colors):
-                                col_layer.data[loop.index].color = built_colors[loop.vertex_index]
+                    _fill_corner_layer(me, col_layer.data, "color", built_colors)
 
                 bpy.context.view_layer.objects.active = obj
 
                 if arm_obj is not None and esk is not None and has_blend_weights:
                     if use_indexed_geometry_for_submesh:
-                        # Indexed source meshes (NSK-style) must bind on source indices directly.
+                        # Indexed source meshes, like NSK meshes, must bind on the source indices
+                        # directly.
                         bind_weights(obj, sub, arm_obj, esk)
                     else:
                         bind_weights_built(
                             obj, sub, arm_obj, esk, built_source_indices, built_palette_groups
                         )
                     # The game draws EMO parts as bone world @ vertex, with no bind shrink.
-                    if source_tag != "EMO":
+                    if not is_emo:
                         _grow_tiny_mesh(obj, arm_obj, esk)
                     remove_unused_vertex_groups(obj)
 
                 if split_submeshes:
-                    # When not importing custom normals, let Blender manage split normals.
-                    # If custom normals were imported, keep them intact.
                     if not import_normals:
                         clear_custom_split_normals(me)
 
-                    if import_tangents:
-                        with contextlib.suppress(RuntimeError):
-                            me.calc_tangents()
+                    with contextlib.suppress(RuntimeError):
+                        me.calc_tangents()
 
-                    if merge_by_distance:
-                        effective_distance = _clamp_merge_distance(me, merge_distance)
-                        bpy.ops.object.mode_set(mode="EDIT")
-                        bpy.ops.mesh.select_all(action="SELECT")
-                        merge_selected_by_distance(
-                            effective_distance,
-                            use_sharp_edge_from_normals=True,
-                        )
-                        bpy.ops.object.mode_set(mode="OBJECT")
+                    _merge_and_quad(me, merge_by_distance, merge_distance, tris_to_quads)
 
-                    if tris_to_quads:
-                        bpy.ops.object.mode_set(mode="EDIT")
-                        bpy.ops.mesh.select_all(action="SELECT")
-                        bpy.ops.mesh.tris_convert_to_quads(
-                            uvs=True,
-                            vcols=True,
-                            materials=True,
-                            seam=True,
-                            sharp=True,
-                        )
-                        bpy.ops.object.mode_set(mode="OBJECT")
-
-                has_uv2_data = any(uv2 != (0.0, 0.0) for uv2 in built_uv2s)
                 emm_info = emm_by_name.get(sub.name.lower())
                 shared_material = None
-                if source_tag == "EMD" and stem.lower().endswith("_scd") and not emm_path:
+                if source_format == "EMD" and stem.lower().endswith("_scd") and not emm_path:
                     existing = bpy.data.materials.get(sub.name)
                     if existing is not None and existing.xv2_material.emm_shader:
                         shared_material = existing if reuse_materials else existing.copy()
@@ -1111,7 +1006,6 @@ def import_emd(
                     if shared_material is not None
                     else create_material(
                         sub.name,
-                        source_format=source_tag,
                         emm_shader=getattr(emm_info, "shader", None),
                         force_shader_template=force_shader_template,
                         reuse_materials=reuse_materials,
@@ -1139,8 +1033,8 @@ def import_emd(
                     material_props.has_emm_extra_data = emm_file.extra_data is not None
                     if emm_file.extra_data is not None:
                         material_props.emm_extra_data = emm_file.extra_data
-                if shared_material is None and source_behavior.use_placeholder_material:
-                    _apply_nsk_placeholder_material(
+                if shared_material is None and is_nsk:
+                    apply_nsk_placeholder_material(
                         material,
                         sub.texture_sampler_defs,
                         emb_main,
@@ -1166,6 +1060,8 @@ def import_emd(
                         material, material.xv2_material.emm_shader, sub.texture_sampler_defs
                     )
                 material.xv2_material.vertex_flags = sub.vertex_flags
+                if shared_material is None:
+                    add_iris_drivers(material, arm_obj)
                 obj.xv2_mesh.emd_version = emd.version
 
                 imported_objects.append(obj)
@@ -1192,39 +1088,11 @@ def import_emd(
 
         mesh_data = merged.data
 
-        if import_tangents:
-            with contextlib.suppress(RuntimeError):
-                mesh_data.calc_tangents()
+        with contextlib.suppress(RuntimeError):
+            mesh_data.calc_tangents()
 
-        if merge_by_distance:
-            effective_distance = _clamp_merge_distance(mesh_data, merge_distance)
-            bpy.ops.object.mode_set(mode="EDIT")
-            bpy.ops.mesh.select_all(action="SELECT")
-            merge_selected_by_distance(
-                effective_distance,
-                use_sharp_edge_from_normals=True,
-            )
-            bpy.ops.object.mode_set(mode="OBJECT")
+        _merge_and_quad(mesh_data, merge_by_distance, merge_distance, tris_to_quads)
 
-        if tris_to_quads:
-            bpy.ops.object.mode_set(mode="EDIT")
-            bpy.ops.mesh.select_all(action="SELECT")
-            bpy.ops.mesh.tris_convert_to_quads(
-                uvs=True,
-                vcols=True,
-                materials=True,
-                seam=True,
-                sharp=True,
-            )
-            bpy.ops.object.mode_set(mode="OBJECT")
-
-    bpy.context.scene.view_settings.view_transform = "Standard"
+    set_standard_view(bpy.context.scene)
     if return_armature:
         return arm_obj, esk
-
-
-__all__ = [
-    "bind_weights",
-    "create_material",
-    "import_emd",
-]

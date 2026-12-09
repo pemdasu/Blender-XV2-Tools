@@ -2,9 +2,9 @@ from pathlib import Path
 
 import bpy
 
+from ..consts import XV2_VERSION
 from .EMM import (
     EMM_DEFAULT_HEADER_SIZE,
-    EMM_DEFAULT_VERSION,
     EMMFile,
     EMMMaterial,
     EMMParameter,
@@ -25,10 +25,9 @@ def collect_object_materials(objects) -> list[bpy.types.Material]:
     return list(materials)
 
 
-def build_emm_file(materials: list[bpy.types.Material]) -> EMMFile:
-    if not materials:
-        raise ValueError("No materials to export.")
-    ordered = sorted(
+def emm_material_order(materials: list[bpy.types.Material]) -> list[bpy.types.Material]:
+    # A mat.ema refers to materials by this order.
+    return sorted(
         materials,
         key=lambda material: (
             material.xv2_material.emm_index
@@ -37,6 +36,12 @@ def build_emm_file(materials: list[bpy.types.Material]) -> EMMFile:
             material.name,
         ),
     )
+
+
+def build_emm_file(materials: list[bpy.types.Material]) -> EMMFile:
+    if not materials:
+        raise ValueError("No materials to export.")
+    ordered = emm_material_order(materials)
     emm_materials: list[EMMMaterial] = []
     for material in ordered:
         props = material.xv2_material
@@ -57,10 +62,10 @@ def build_emm_file(materials: list[bpy.types.Material]) -> EMMFile:
             )
         )
 
-    # File header values come from the first material that was imported from an EMM file.
+    # The file header values come from the first material that came from an EMM file.
     source = next((m.xv2_material for m in ordered if m.xv2_material.emm_index >= 0), None)
     if source is None:
-        return EMMFile(EMM_DEFAULT_VERSION, EMM_DEFAULT_HEADER_SIZE, emm_materials)
+        return EMMFile(XV2_VERSION, EMM_DEFAULT_HEADER_SIZE, emm_materials)
     return EMMFile(
         version=source.emm_version,
         header_size=source.emm_header_size,

@@ -1,19 +1,21 @@
 from .EMB import (
-    EMBEntry,
-    EMBFile,
-    _extract_dyt_lines,
+    default_entry_name,
+    dyt_emb_paths,
     emb_stem_from_path,
+    extract_dyt_lines,
     load_emb_image,
     locate_emb_files,
     read_emb,
+    stem_and_chara_code,
 )
 
 __all__ = [
-    "EMBEntry",
-    "EMBFile",
+    "default_entry_name",
+    "dyt_emb_paths",
     "emb_stem_from_path",
+    "extract_dyt_lines",
     "read_emb",
     "load_emb_image",
     "locate_emb_files",
-    "_extract_dyt_lines",
+    "stem_and_chara_code",
 ]

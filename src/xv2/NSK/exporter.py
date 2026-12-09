@@ -7,49 +7,35 @@ from pathlib import Path
 import bpy
 import mathutils
 
-from ...utils import remove_unused_vertex_groups
-from ..consts import BLENDER_DUPLICATE_SUFFIX_RE, EMD_DEFAULT_VERSION
-from ..EAN.exporter_char import _build_skeleton_from_armature
-from ..EMD import EMD_File, EMD_Mesh, EMD_Model
-from ..EMD.exporter import _build_emd_bytes, _build_submeshes_from_object
-from ..ESK import DEFAULT_BONE_EXTRA_BYTES, ESK_SIGNATURE, ESK_Bone
-from ..ESK.exporter import (
-    _pack_relative_transforms,
-    _read_skeleton_layout,
-    get_or_create_skeleton_id,
+from ...utils import is_armature, remove_unused_vertex_groups
+from ...utils.binary import pad_to, u32
+from ..consts import (
+    ESK_SIGNATURE,
+    NSK_EMD_OFFSET_ADDRESS,
+    XV2_VERSION,
+    strip_blender_duplicate_suffix,
 )
-from .NSK import NSK_EMD_OFFSET_ADDRESS
+from ..EMD import EMD_File, EMD_Mesh, EMD_Model, aabb
+from ..EMD.exporter import _build_emd_bytes, _build_submeshes_from_object
+from ..ESK import DEFAULT_BONE_EXTRA_BYTES, ESK_Bone
+from ..ESK.ESK import (
+    bone_chain,
+    bone_world_matrix,
+    build_skeleton_bytes,
+    pack_esk_header,
+    patch_skeleton_template,
+    set_child_sibling_indices,
+)
+from ..ESK.exporter import build_skeleton_from_armature, get_or_create_skeleton_id
+from .NSK import nsk_emd_offset
 
 
-def _strip_blender_duplicate_suffix(name: str) -> str:
-    match = BLENDER_DUPLICATE_SUFFIX_RE.match(name)
-    if match is None:
-        return name
-    return str(match.group("base"))
-
-
-def _strip_suffix(name: str, suffix: str) -> str:
-    if name.endswith(suffix):
-        return name[: -len(suffix)]
-    return name
-
-
-def _empty_bone_name(name: str) -> str:
-    normalized_name = _strip_blender_duplicate_suffix(name)
-    if normalized_name.endswith("_model"):
-        return _strip_suffix(normalized_name, "_model").strip()
-    if normalized_name.endswith("_mesh"):
-        return _strip_suffix(normalized_name, "_mesh").strip()
-    return ""
-
-
-def _empty_kind(name: str) -> str | None:
-    normalized_name = _strip_blender_duplicate_suffix(name)
-    if normalized_name.endswith("_model"):
-        return "model"
-    if normalized_name.endswith("_mesh"):
-        return "mesh"
-    return None
+def _parse_empty_name(name: str) -> tuple[str | None, str]:
+    normalized_name = strip_blender_duplicate_suffix(name)
+    for kind in ("model", "mesh"):
+        if normalized_name.endswith(f"_{kind}"):
+            return kind, normalized_name.removesuffix(f"_{kind}").strip()
+    return None, ""
 
 
 def _matrix_in_armature_space(obj: bpy.types.Object, arm_obj: bpy.types.Object) -> mathutils.Matrix:
@@ -60,17 +46,10 @@ def _matrix_in_model_space(obj: bpy.types.Object, arm_obj: bpy.types.Object) -> 
     # The *_model empty becomes the part bone, so the vertices keep every transform below it.
     parent = obj.parent
     while parent is not None and parent is not arm_obj:
-        if parent.type == "EMPTY" and _empty_kind(parent.name) == "model":
+        if parent.type == "EMPTY" and _parse_empty_name(parent.name)[0] == "model":
             return parent.matrix_world.inverted_safe() @ obj.matrix_world
         parent = parent.parent
     return obj.matrix_local.copy()
-
-
-def _empty_matrix_in_nsk_space(
-    obj: bpy.types.Object,
-    arm_obj: bpy.types.Object,
-) -> mathutils.Matrix:
-    return _matrix_in_armature_space(obj, arm_obj)
 
 
 def _direct_mesh_matrix_in_nsk_space(
@@ -79,7 +58,7 @@ def _direct_mesh_matrix_in_nsk_space(
 ) -> mathutils.Matrix:
     matrix = _matrix_in_armature_space(obj, arm_obj)
 
-    # No-empty flow needs to compensate for the display +90deg X armature orientation.
+    # Without structure empties, undo the +90 degree X rotation the armature gets on import.
     rx, ry, rz = arm_obj.rotation_euler
     if abs(rx - math.radians(90.0)) < 1e-4 and abs(ry) < 1e-4 and abs(rz) < 1e-4:
         axis_fix = mathutils.Matrix.Rotation(math.radians(90.0), 4, "X")
@@ -88,49 +67,26 @@ def _direct_mesh_matrix_in_nsk_space(
     return matrix
 
 
-def _rebuild_child_sibling_indices(bones: list[ESK_Bone]) -> None:
-    for bone in bones:
-        bone.child_index = -1
-        bone.sibling_index = -1
-
-    children_by_parent: dict[int, list[int]] = {}
-    for bone in bones[1:]:
-        if bone.parent_index < 0 or bone.parent_index >= len(bones):
-            bone.parent_index = 0 if bones else -1
-        children_by_parent.setdefault(bone.parent_index, []).append(bone.index)
-
-    for parent_index, child_indices in children_by_parent.items():
-        if 0 <= parent_index < len(bones) and child_indices:
-            bones[parent_index].child_index = child_indices[0]
-            for idx, child_index in enumerate(child_indices):
-                bones[child_index].sibling_index = (
-                    child_indices[idx + 1] if idx + 1 < len(child_indices) else -1
-                )
+def _named_empties(arm_obj: bpy.types.Object):
+    for child in arm_obj.children_recursive:
+        if child.type == "EMPTY":
+            empty_kind, bone_name = _parse_empty_name(child.name)
+            if empty_kind is not None and bone_name:
+                yield child, empty_kind, bone_name
 
 
 def _collect_empty_bone_specs(
     arm_obj: bpy.types.Object,
 ) -> list[tuple[str, str | None, mathutils.Matrix]]:
     specs_with_depth: list[tuple[int, int, str, str | None, mathutils.Matrix]] = []
-    for child in arm_obj.children_recursive:
-        if child.type != "EMPTY":
-            continue
-
-        empty_kind = _empty_kind(child.name)
-        if empty_kind is None:
-            continue
-
-        bone_name = _empty_bone_name(child.name)
-        if not bone_name:
-            continue
-
+    for child, empty_kind, bone_name in _named_empties(arm_obj):
         depth = 0
         parent_bone_name: str | None = None
         parent = child.parent
         while parent is not None and parent is not arm_obj:
             depth += 1
             if parent.type == "EMPTY":
-                empty_parent_bone_name = _empty_bone_name(parent.name)
+                empty_parent_bone_name = _parse_empty_name(parent.name)[1]
                 if empty_parent_bone_name:
                     parent_bone_name = empty_parent_bone_name
                     break
@@ -143,13 +99,13 @@ def _collect_empty_bone_specs(
                 kind_priority,
                 bone_name,
                 parent_bone_name,
-                _empty_matrix_in_nsk_space(child, arm_obj),
+                _matrix_in_armature_space(child, arm_obj),
             )
         )
 
     specs_with_depth.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    # If both *_model and *_mesh map to the same stripped name, prefer *_model.
+    # If a *_model and a *_mesh have the same stripped name, use the *_model.
     deduped: list[tuple[str, str | None, mathutils.Matrix]] = []
     seen_names: set[str] = set()
     for _depth, _priority, bone_name, parent_name, matrix in specs_with_depth:
@@ -167,18 +123,8 @@ def _add_missing_bones_from_specs(
     if not specs:
         return
 
-    index_by_name = {bone.name: bone.index for bone in esk.bones if getattr(bone, "name", None)}
+    index_by_name = esk.index_by_name()
     world_cache: dict[int, mathutils.Matrix] = {}
-
-    def compute_world(index: int) -> mathutils.Matrix:
-        if index in world_cache:
-            return world_cache[index]
-        bone = esk.bones[index]
-        matrix = bone.matrix.copy()
-        if 0 <= bone.parent_index < len(esk.bones) and esk.bones[bone.parent_index] is not bone:
-            matrix = compute_world(bone.parent_index) @ matrix
-        world_cache[index] = matrix
-        return matrix
 
     for bone_name, parent_name, target_world in specs:
         if bone_name in index_by_name:
@@ -186,7 +132,7 @@ def _add_missing_bones_from_specs(
 
         parent_index = index_by_name.get(parent_name or "", 0 if esk.bones else -1)
         if parent_index >= 0 and parent_index < len(esk.bones):
-            parent_world = compute_world(parent_index)
+            parent_world = bone_world_matrix(esk.bones, parent_index, world_cache)
             local_matrix = parent_world.inverted_safe() @ target_world
         else:
             parent_index = -1
@@ -206,12 +152,10 @@ def _add_missing_bones_from_specs(
         index_by_name[bone_name] = bone_index
         world_cache.clear()
 
-    _rebuild_child_sibling_indices(esk.bones)
-
-
-def _add_missing_empty_bones_to_skeleton(esk, arm_obj: bpy.types.Object) -> None:
-    specs = _collect_empty_bone_specs(arm_obj)
-    _add_missing_bones_from_specs(esk, specs)
+    for bone in esk.bones[1:]:
+        if not 0 <= bone.parent_index < len(esk.bones):
+            bone.parent_index = 0
+    set_child_sibling_indices(esk.bones)
 
 
 def _collect_direct_mesh_bone_specs(
@@ -223,7 +167,7 @@ def _collect_direct_mesh_bone_specs(
     mesh_sources = [child for child in arm_obj.children_recursive if child.type == "MESH"]
 
     for mesh_obj in mesh_sources:
-        bone_name = (mesh_obj.name or "").strip()
+        bone_name = mesh_obj.name.strip()
         if not bone_name or bone_name in seen_names:
             continue
         seen_names.add(bone_name)
@@ -232,62 +176,19 @@ def _collect_direct_mesh_bone_specs(
     return specs
 
 
-def _add_missing_direct_mesh_bones_to_skeleton(esk, arm_obj: bpy.types.Object) -> None:
-    if _has_structure_empties(arm_obj):
-        return
-    specs = _collect_direct_mesh_bone_specs(arm_obj)
-    _add_missing_bones_from_specs(esk, specs)
-
-
 def _has_structure_empties(arm_obj: bpy.types.Object) -> bool:
-    for child in arm_obj.children_recursive:
-        if child.type != "EMPTY":
-            continue
-        if _empty_kind(child.name) is not None:
-            return True
-    return False
-
-
-def _update_mesh_bounds(mesh: EMD_Mesh) -> None:
-    all_positions = [v.pos for sub in mesh.submeshes for v in sub.vertices]
-    if not all_positions:
-        return
-    xs = [p[0] for p in all_positions]
-    ys = [p[1] for p in all_positions]
-    zs = [p[2] for p in all_positions]
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
-    min_z, max_z = min(zs), max(zs)
-    size_x = max_x - min_x
-    size_y = max_y - min_y
-    size_z = max_z - min_z
-    center_x = (max_x + min_x) / 2.0
-    center_y = (max_y + min_y) / 2.0
-    center_z = (max_z + min_z) / 2.0
-    mesh.aabb_center = (center_x, center_y, center_z, size_x)
-    mesh.aabb_min = (min_x, min_y, min_z, size_y)
-    mesh.aabb_max = (max_x, max_y, max_z, size_z)
+    return any(
+        child.type == "EMPTY" and _parse_empty_name(child.name)[0] is not None
+        for child in arm_obj.children_recursive
+    )
 
 
 def _collect_model_empty_targets(arm_obj: bpy.types.Object) -> dict[str, mathutils.Matrix]:
     targets: dict[str, mathutils.Matrix] = {}
-    for child in arm_obj.children_recursive:
-        if child.type != "EMPTY":
-            continue
-
-        empty_kind = _empty_kind(child.name)
-        if empty_kind is None:
-            continue
-
-        bone_name = _empty_bone_name(child.name)
-        if not bone_name:
-            continue
-        if empty_kind == "model":
-            # Preferred source for model-bone placement.
-            targets[bone_name] = _empty_matrix_in_nsk_space(child, arm_obj)
-        elif bone_name not in targets:
-            # Fallback if only *_mesh exists.
-            targets[bone_name] = _empty_matrix_in_nsk_space(child, arm_obj)
+    for child, empty_kind, bone_name in _named_empties(arm_obj):
+        # A *_model empty wins over a *_mesh empty with the same name.
+        if empty_kind == "model" or bone_name not in targets:
+            targets[bone_name] = _matrix_in_armature_space(child, arm_obj)
     return targets
 
 
@@ -296,7 +197,7 @@ def _collect_direct_mesh_targets(arm_obj: bpy.types.Object) -> dict[str, mathuti
     for child in arm_obj.children:
         if child.type != "MESH":
             continue
-        bone_name = (child.name or "").strip()
+        bone_name = child.name.strip()
         if not bone_name:
             continue
         targets[bone_name] = _direct_mesh_matrix_in_nsk_space(child, arm_obj)
@@ -308,13 +209,12 @@ def _apply_model_empty_transforms_to_skeleton(
 ) -> None:
     target_world_by_name = _collect_model_empty_targets(arm_obj)
     if not target_world_by_name:
-        # Fallback: when no structure empties exist, allow direct mesh transforms
-        # to drive matching bone transforms.
+        # If there are no structure empties, the mesh transforms drive the matching bone transforms.
         target_world_by_name = _collect_direct_mesh_targets(arm_obj)
     if not target_world_by_name:
         return
 
-    index_by_name = {bone.name: bone.index for bone in esk.bones if getattr(bone, "name", None)}
+    index_by_name = esk.index_by_name()
     target_world_by_index = {
         index_by_name[name]: matrix
         for name, matrix in target_world_by_name.items()
@@ -328,33 +228,16 @@ def _apply_model_empty_transforms_to_skeleton(
     def bone_depth(index: int) -> int:
         if index in depth_cache:
             return depth_cache[index]
-        depth = 0
-        visited = set()
-        parent_index = esk.bones[index].parent_index
-        while 0 <= parent_index < len(esk.bones) and parent_index not in visited:
-            visited.add(parent_index)
-            depth += 1
-            parent_index = esk.bones[parent_index].parent_index
-        depth_cache[index] = depth
-        return depth
+        depth_cache[index] = len(bone_chain(esk.bones, index)) - 1
+        return depth_cache[index]
 
     world_cache: dict[int, mathutils.Matrix] = {}
-
-    def compute_world(index: int) -> mathutils.Matrix:
-        if index in world_cache:
-            return world_cache[index]
-        bone = esk.bones[index]
-        matrix = bone.matrix.copy()
-        if 0 <= bone.parent_index < len(esk.bones) and esk.bones[bone.parent_index] is not bone:
-            matrix = compute_world(bone.parent_index) @ matrix
-        world_cache[index] = matrix
-        return matrix
 
     for bone_index in sorted(target_world_by_index.keys(), key=bone_depth):
         bone = esk.bones[bone_index]
         parent_index = bone.parent_index
         parent_world = (
-            compute_world(parent_index)
+            bone_world_matrix(esk.bones, parent_index, world_cache)
             if 0 <= parent_index < len(esk.bones)
             else mathutils.Matrix.Identity(4)
         )
@@ -373,20 +256,17 @@ def _build_mesh_from_objects(
     mesh_name: str,
     mesh_objects: list[bpy.types.Object],
     arm_obj: bpy.types.Object,
-    synthetic_model_bone_names: set[str] | None = None,
+    synthetic_model_bone_names: set[str],
+    use_bind_bones: bool,
 ) -> EMD_Mesh | None:
     mesh = EMD_Mesh()
     mesh.name = mesh_name
-    arm_bone_names = set()
-    if arm_obj and getattr(arm_obj, "data", None) and hasattr(arm_obj.data, "bones"):
-        arm_bone_names = {bone.name for bone in arm_obj.data.bones}
-    model_has_matching_bone = model_name in arm_bone_names or (
-        synthetic_model_bone_names is not None and model_name in synthetic_model_bone_names
+    arm_bone_names = {bone.name for bone in arm_obj.data.bones}
+    model_has_matching_bone = (
+        model_name in arm_bone_names or model_name in synthetic_model_bone_names
     )
 
     for mesh_obj in mesh_objects:
-        if mesh_obj.type != "MESH":
-            continue
         remove_unused_vertex_groups(mesh_obj)
         local_matrix = _matrix_in_model_space(mesh_obj, arm_obj)
         has_local_transform = not local_matrix.is_identity
@@ -400,21 +280,25 @@ def _build_mesh_from_objects(
             try:
                 temp_mesh.transform(local_matrix)
                 mesh.submeshes.extend(
-                    _build_submeshes_from_object(mesh_obj, arm_obj, mesh_data=temp_mesh)
+                    _build_submeshes_from_object(mesh_obj, arm_obj, temp_mesh, use_bind_bones)
                 )
             finally:
                 bpy.data.meshes.remove(temp_mesh)
         else:
-            mesh.submeshes.extend(_build_submeshes_from_object(mesh_obj, arm_obj))
+            mesh.submeshes.extend(
+                _build_submeshes_from_object(mesh_obj, arm_obj, use_bind_bones=use_bind_bones)
+            )
     if not mesh.submeshes:
         return None
-    _update_mesh_bounds(mesh)
+    mesh.aabb_center, mesh.aabb_min, mesh.aabb_max = aabb(
+        [v.pos for sub in mesh.submeshes for v in sub.vertices]
+    )
     return mesh
 
 
-def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object) -> EMD_File:
+def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object, use_bind_bones: bool) -> EMD_File:
     emd = EMD_File()
-    emd.version = EMD_DEFAULT_VERSION
+    emd.version = XV2_VERSION
     has_structure_empties = _has_structure_empties(arm_obj)
 
     used_mesh_ptrs: set[int] = set()
@@ -425,12 +309,12 @@ def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object) -> EMD_File:
         if child.type != "EMPTY":
             continue
 
-        model_name = _strip_suffix(child.name, "_model") or child.name
+        model_name = child.name.removesuffix("_model") or child.name
         mesh_entries: list[tuple[str, list[bpy.types.Object]]] = []
 
         for model_child in child.children:
             if model_child.type == "EMPTY":
-                mesh_name = _strip_suffix(model_child.name, "_mesh") or model_child.name
+                mesh_name = model_child.name.removesuffix("_mesh") or model_child.name
                 mesh_objects = [obj for obj in model_child.children if obj.type == "MESH"]
                 if mesh_objects:
                     mesh_entries.append((mesh_name, mesh_objects))
@@ -442,37 +326,24 @@ def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object) -> EMD_File:
         if mesh_entries:
             model_entries.append((model_name, mesh_entries))
 
-    for child in arm_obj.children:
-        if child.type != "MESH":
-            continue
-        ptr = child.as_pointer()
-        if ptr in used_mesh_ptrs:
-            continue
+    def loose_meshes(objects) -> list[bpy.types.Object]:
+        return [
+            obj for obj in objects if obj.type == "MESH" and obj.as_pointer() not in used_mesh_ptrs
+        ]
+
+    # Meshes outside the structure empties become their own models. With no structure at all,
+    # look at every mesh below the armature.
+    meshes = loose_meshes(arm_obj.children)
+    if not model_entries and not meshes:
+        meshes = loose_meshes(arm_obj.children_recursive)
+    for child in meshes:
         model_entries.append((child.name, [(child.name, [child])]))
-        used_mesh_ptrs.add(ptr)
         if not has_structure_empties and child.name:
             synthetic_model_bone_names.add(child.name)
 
-    if not model_entries:
-        for child in arm_obj.children_recursive:
-            if child.type != "MESH":
-                continue
-            ptr = child.as_pointer()
-            if ptr in used_mesh_ptrs:
-                continue
-            model_entries.append((child.name, [(child.name, [child])]))
-            used_mesh_ptrs.add(ptr)
-            if not has_structure_empties and child.name:
-                synthetic_model_bone_names.add(child.name)
-
-    first_mesh_obj = None
-    for _model_name, mesh_entries in model_entries:
-        for _mesh_name, mesh_objects in mesh_entries:
-            if mesh_objects:
-                first_mesh_obj = mesh_objects[0]
-                break
-        if first_mesh_obj is not None:
-            break
+    first_mesh_obj = next(
+        (objs[0] for _, mesh_entries in model_entries for _, objs in mesh_entries if objs), None
+    )
     if first_mesh_obj is not None:
         emd.version = first_mesh_obj.xv2_mesh.emd_version
 
@@ -485,7 +356,8 @@ def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object) -> EMD_File:
                 mesh_name,
                 mesh_objects,
                 arm_obj,
-                synthetic_model_bone_names=synthetic_model_bone_names,
+                synthetic_model_bone_names,
+                use_bind_bones,
             )
             if built_mesh is not None:
                 model.meshes.append(built_mesh)
@@ -496,101 +368,34 @@ def _build_emd_from_armature_hierarchy(arm_obj: bpy.types.Object) -> EMD_File:
 
 
 def _build_esk_bytes_from_armature(arm_obj: bpy.types.Object) -> bytes:
-    esk, _, _ = _build_skeleton_from_armature(arm_obj)
+    esk = build_skeleton_from_armature(arm_obj)
 
     props = arm_obj.xv2_armature
     root_name_original = props.nsk_root_name.strip()
     if root_name_original and esk.bones:
         esk.bones[0].name = root_name_original
 
-    _add_missing_empty_bones_to_skeleton(esk, arm_obj)
-    _add_missing_direct_mesh_bones_to_skeleton(esk, arm_obj)
+    _add_missing_bones_from_specs(esk, _collect_empty_bone_specs(arm_obj))
+    if not _has_structure_empties(arm_obj):
+        _add_missing_bones_from_specs(esk, _collect_direct_mesh_bone_specs(arm_obj))
     _apply_model_empty_transforms_to_skeleton(esk, arm_obj)
 
     source_path = props.esk_template_path.strip()
     source_esk_data = _read_source_esk_blob(source_path)
     if source_esk_data:
-        templated = _build_esk_bytes_from_template(source_esk_data, esk.bones)
+        templated = patch_skeleton_template(source_esk_data, esk.bones, absolute=False)
         if templated is not None:
-            return templated
+            return bytes(templated)
 
-    version = props.esk_version
-    i10 = props.esk_i10
-    i12 = props.esk_i12 & 0xFFFFFFFF
-    i24 = props.esk_i24 & 0xFFFFFFFF
-    skeleton_flag = props.skeleton_flag
-    skeleton_id = get_or_create_skeleton_id(arm_obj)
-
-    skeleton_bytes = _build_nsk_skeleton_bytes(
+    # NSK keeps extra values for each bone. The default is (0, 0, 65535, 0).
+    skeleton_bytes = build_skeleton_bytes(
         esk.bones,
-        skeleton_flag=skeleton_flag,
-        skeleton_id=skeleton_id,
+        props.skeleton_flag,
+        get_or_create_skeleton_id(arm_obj),
+        alignment=16,
+        extra_bytes=DEFAULT_BONE_EXTRA_BYTES * len(esk.bones),
     )
-
-    out = bytearray()
-    out.extend(struct.pack("<I", ESK_SIGNATURE))
-    out.extend(struct.pack("<H", 0xFFFE))
-    out.extend(struct.pack("<H", 0x001C))
-    out.extend(struct.pack("<H", version))
-    out.extend(struct.pack("<H", i10))
-    out.extend(struct.pack("<I", i12))
-    out.extend(struct.pack("<I", 32))  # Offset to skeleton
-    out.extend(struct.pack("<I", 0))  # NSK EMD offset placeholder (filled later)
-    out.extend(struct.pack("<I", i24))
-    out.extend(struct.pack("<I", 0))
-    out.extend(skeleton_bytes)
-    return bytes(out)
-
-
-def _build_nsk_skeleton_bytes(
-    bones: list[ESK_Bone],
-    skeleton_flag: int = 0,
-    skeleton_id: int = 0,
-) -> bytes:
-    bone_count = len(bones)
-    header_size = 36
-    index_rel = header_size
-    name_rel = index_rel + bone_count * 8
-    string_off = name_rel + bone_count * 4
-
-    strings = bytearray()
-    name_offsets = []
-    for bone in bones:
-        name_offsets.append(len(strings))
-        strings.extend(bone.name.encode("ascii", "ignore") + b"\x00")
-
-    data = bytearray()
-    data.extend(struct.pack("<h", bone_count))
-    data.extend(struct.pack("<h", int(skeleton_flag)))
-    data.extend(struct.pack("<I", index_rel))
-    data.extend(struct.pack("<I", name_rel))
-    data.extend(struct.pack("<I", 0))  # relative transforms offset
-    data.extend(struct.pack("<I", 0))  # absolute transforms offset (unused for NSK)
-    data.extend(struct.pack("<I", 0))  # IK offset
-    data.extend(struct.pack("<I", 0))  # extra values offset
-    data.extend(struct.pack("<Q", int(skeleton_id) & 0xFFFFFFFFFFFFFFFF))
-
-    for bone in bones:
-        data.extend(
-            struct.pack("<hhhH", bone.parent_index, bone.child_index, bone.sibling_index, 0)
-        )
-
-    for offset in name_offsets:
-        data.extend(struct.pack("<I", string_off + offset))
-    data.extend(strings)
-
-    rel_off = (len(data) + 15) & ~15
-    if rel_off > len(data):
-        data.extend(b"\x00" * (rel_off - len(data)))
-    struct.pack_into("<I", data, 12, rel_off)
-    data.extend(_pack_relative_transforms(bones))
-
-    extra_off = len(data)
-    struct.pack_into("<I", data, 24, extra_off)
-    # NSK keeps per-bone extra values; default tuple is (0, 0, 65535, 0).
-    data.extend(DEFAULT_BONE_EXTRA_BYTES * bone_count)
-
-    return bytes(data)
+    return pack_esk_header(props) + skeleton_bytes
 
 
 def _read_source_esk_blob(source_path: str) -> bytes | None:
@@ -601,65 +406,30 @@ def _read_source_esk_blob(source_path: str) -> bytes | None:
         return None
 
     data = src.read_bytes()
-    if len(data) < 32 or data[:4] != b"#ESK":
+    if len(data) < 32 or u32(data, 0) != ESK_SIGNATURE:
         return None
 
-    # Source may be either .esk or .nsk. For .nsk, keep only the ESK section.
-    if len(data) >= NSK_EMD_OFFSET_ADDRESS + 4:
-        emd_off = struct.unpack_from("<I", data, NSK_EMD_OFFSET_ADDRESS)[0]
-        if 0 < emd_off <= len(data) and data[emd_off : emd_off + 4] == b"#EMD":
-            return data[:emd_off]
-
-    return data
-
-
-def _build_esk_bytes_from_template(source_esk_data: bytes, bones) -> bytes | None:
-    layout = _read_skeleton_layout(source_esk_data)
-    if layout is None:
-        return None
-
-    bone_count = int(layout["bone_count"])
-    if bone_count != len(bones):
-        return None
-
-    source_names = list(layout["names"])
-    if source_names != [bone.name for bone in bones]:
-        return None
-
-    rel_blob = _pack_relative_transforms(bones)
-    rel_off = int(layout["rel_off"])
-    if rel_off + len(rel_blob) > len(source_esk_data):
-        return None
-
-    out = bytearray(source_esk_data)
-    out[rel_off : rel_off + len(rel_blob)] = rel_blob
-    # NSK export keeps only relative transforms; clear absolute-transform offset.
-    skel_off = struct.unpack_from("<I", out, 16)[0]
-    if skel_off + 20 <= len(out):
-        struct.pack_into("<I", out, skel_off + 16, 0)
-    return bytes(out)
+    # The source is an .esk or an .nsk file. For .nsk, keep only the ESK part.
+    emd_offset = nsk_emd_offset(data)
+    return data if emd_offset is None else data[:emd_offset]
 
 
 def export_nsk(filepath: str, arm_obj: bpy.types.Object) -> tuple[bool, str | None]:
-    if arm_obj is None or arm_obj.type != "ARMATURE":
+    if not is_armature(arm_obj):
         return False, "Select an armature to export."
 
     try:
-        emd = _build_emd_from_armature_hierarchy(arm_obj)
+        emd = _build_emd_from_armature_hierarchy(arm_obj, use_bind_bones=True)
         if not emd.models:
             return False, "No mesh models found under this armature."
 
         esk_bytes = _build_esk_bytes_from_armature(arm_obj)
         emd_bytes = _build_emd_bytes(emd)
 
-        emd_offset = (len(esk_bytes) + 15) & ~15
         out = bytearray(esk_bytes)
-        if len(out) < emd_offset:
-            out.extend(b"\x00" * (emd_offset - len(out)))
+        pad_to(out, 16)
+        emd_offset = len(out)
         out.extend(emd_bytes)
-
-        if len(out) < NSK_EMD_OFFSET_ADDRESS + 4:
-            return False, "Generated NSK data is invalid."
         struct.pack_into("<I", out, NSK_EMD_OFFSET_ADDRESS, emd_offset)
 
         Path(filepath).write_bytes(out)
@@ -668,7 +438,7 @@ def export_nsk(filepath: str, arm_obj: bpy.types.Object) -> tuple[bool, str | No
         import traceback
 
         traceback.print_exc()
-        return False, f"Unexpected error while exporting NSK: {exc}"
+        return False, f"Could not export NSK: {exc}"
 
 
 __all__ = ["export_nsk"]

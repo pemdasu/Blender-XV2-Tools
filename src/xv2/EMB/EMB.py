@@ -4,11 +4,12 @@ import os
 import struct
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import bpy
 
 from ...utils import read_cstring
-from ...utils.binary import u16, u32
+from ...utils.binary import u32
 from ...utils.blender_warnings import warn_on_error
 from ..consts import (
     DDSD_CAPS,
@@ -49,7 +50,7 @@ def _force_image_colorspace(image: bpy.types.Image, name: str) -> bpy.types.Imag
             return image
     except (AttributeError, RuntimeError):
         pass
-    # As a last resort, duplicate the image datablock and apply the colorspace on the copy.
+    # If that fails, copy the image datablock and set the colorspace on the copy.
     with warn_on_error(
         f"Could not copy image before setting colorspace to {name}",
         AttributeError,
@@ -63,34 +64,37 @@ def _force_image_colorspace(image: bpy.types.Image, name: str) -> bpy.types.Imag
     return image
 
 
+@dataclass
 class EMBEntry:
-    def __init__(self):
-        self.index = 0
-        self.name = ""
-        self.data: bytes = b""
+    index: int = 0
+    name: str = ""
+    data: bytes = b""
 
 
+@dataclass
 class EMBFile:
-    def __init__(self):
-        self.entries: list[EMBEntry] = []
-        self.path = ""
-        # Extra header/meta fields (to match LB parser)
-        self.is_emz = False
-        self.i_08: int | None = None
-        self.i_10: int | None = None
-        self.use_file_names: bool | None = None
+    entries: list[EMBEntry] = field(default_factory=list)
+    path: str = ""
 
 
-def _normalize_source_path(path: str) -> str:
-    if not path:
-        return ""
-    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+def default_entry_name(index: int) -> str:
+    return f"DATA{index:03d}.dds"
+
+
+def stem_and_chara_code(path: str) -> tuple[str, str]:
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return stem, stem.split("_")[0]
+
+
+def dyt_emb_paths(base_path: str) -> list[str]:
+    # base_path is the EMB path without its extension.
+    return [f"{base_path}_dyt.emb", f"{base_path}.dyt.emb"]
 
 
 def _source_token(path: str) -> str:
-    normalized = _normalize_source_path(path)
-    if not normalized:
+    if not path:
         return "nosrc"
+    normalized = os.path.normcase(os.path.normpath(os.path.abspath(path)))
     digest = hashlib.sha1(normalized.encode("utf-8", "replace")).hexdigest()
     return digest[:10]
 
@@ -114,12 +118,10 @@ def _image_matches_emb_entry(image: bpy.types.Image, source_token: str, entry_in
 
 def _build_image_name(
     emb_path: str,
-    entry_index: int,
     image_base: str,
 ) -> str:
     source_name = emb_stem_from_path(emb_path)
-    base_name = os.path.basename(image_base) or f"EMB_{int(entry_index):03d}.dds"
-    tex_name = os.path.splitext(base_name)[0]
+    tex_name = os.path.splitext(os.path.basename(image_base))[0]
     source_prefix = f"{source_name}_"
     if source_name and tex_name.lower().startswith(source_prefix.lower()):
         return tex_name
@@ -128,19 +130,20 @@ def _build_image_name(
     return tex_name
 
 
-def _create_image_name(clean_name: str, source_token: str, entry_index: int) -> str:
-    image_name = clean_name
+def _free_image_name(base_name: str, source_token: str, entry_index: int | None = None) -> str:
+    # With entry_index, an image already loaded from that EMB entry keeps its name.
+    image_name = base_name
     suffix = 0
     token_short = (source_token or "dup")[:6]
-    while True:
-        existing = bpy.data.images.get(image_name)
-        if not existing or _image_matches_emb_entry(existing, source_token, entry_index):
-            return image_name
+    while (existing := bpy.data.images.get(image_name)) and not (
+        entry_index is not None and _image_matches_emb_entry(existing, source_token, entry_index)
+    ):
         suffix += 1
         if suffix == 1:
-            image_name = f"{clean_name}_{token_short}"
+            image_name = f"{base_name}_{token_short}"
         else:
-            image_name = f"{clean_name}_{token_short}_{suffix}"
+            image_name = f"{base_name}_{token_short}_{suffix}"
+    return image_name
 
 
 def read_emb(path: str) -> EMBFile | None:
@@ -163,41 +166,23 @@ def read_emb(path: str) -> EMBFile | None:
     emb = EMBFile()
     emb.path = path
 
-    # Header fields (to match LB parser)
-    emb.i_08 = u16(view, 8)
-    emb.i_10 = u16(view, 10)
     total_entries = u32(view, 12)
     contents_offset = u32(view, 24)
     file_name_table_offset = u32(view, 28)
-    emb.use_file_names = file_name_table_offset != 0
 
-    offsets: list[int] = []
-    sizes: list[int] = []
     for i in range(total_entries):
         entry_offset = contents_offset + i * 8
         if entry_offset + 8 > len(view):
             break
-        rel_offset = u32(view, entry_offset)
-        data_offset = rel_offset + entry_offset
-        data_size = u32(view, entry_offset + 4)
-        offsets.append(data_offset)
-        sizes.append(data_size)
-
-    name_offsets: list[int] = []
-    if file_name_table_offset != 0:
-        for i in range(total_entries):
-            noff = file_name_table_offset + 4 * i
-            if noff + 4 <= len(view):
-                name_offsets.append(u32(view, noff))
-
-    for i in range(len(offsets)):
         entry = EMBEntry()
         entry.index = i
-        if file_name_table_offset != 0 and i < len(name_offsets):
-            entry.name = read_cstring(view, name_offsets[i])
+        name_ptr = file_name_table_offset + 4 * i
+        if file_name_table_offset != 0 and name_ptr + 4 <= len(view):
+            entry.name = read_cstring(raw, base + u32(view, name_ptr))
         else:
-            entry.name = f"DATA{i:03d}.dds"
-        entry.data = view[offsets[i] : offsets[i] + sizes[i]].tobytes()
+            entry.name = default_entry_name(i)
+        data_offset = u32(view, entry_offset) + entry_offset
+        entry.data = view[data_offset : data_offset + u32(view, entry_offset + 4)].tobytes()
         emb.entries.append(entry)
 
     return emb
@@ -210,8 +195,6 @@ def load_emb_image(
     warn: Callable[[str], None] | None = None,
 ) -> bpy.types.Image | None:
     def _warn(message: str) -> None:
-        if not message:
-            return
         if warn:
             with contextlib.suppress(RuntimeError):
                 warn(message)
@@ -220,7 +203,7 @@ def load_emb_image(
         return None
 
     emb_file = os.path.basename(emb_path)
-    entry_label = entry.name or f"DATA{entry.index:03d}.dds"
+    entry_label = entry.name or default_entry_name(entry.index)
 
     sig_index = entry.data.find(b"DDS ")
     if sig_index == -1:
@@ -229,7 +212,6 @@ def load_emb_image(
 
     dds_data = entry.data[sig_index:]
 
-    # DDS sanity checks and patching to keep Blender happy.
     try:
         header_size = u32(dds_data, 4)
         if header_size != 124:
@@ -239,8 +221,10 @@ def load_emb_image(
             )
             return None
         fourcc = dds_data[84:88]
+        # A zero FourCC is an uncompressed RGB(A) texture, like some modded eye textures.
+        uncompressed = fourcc == b"\0\0\0\0"
         allowed = {b"DXT1", b"DXT3", b"DXT5", b"BC1 ", b"BC2 ", b"BC3 ", b"BC4 ", b"BC5 ", b"ATI2"}
-        if fourcc and fourcc not in allowed:
+        if not uncompressed and fourcc not in allowed:
             fourcc_text = fourcc.decode("ascii", errors="replace").strip() or repr(fourcc)
             _warn(
                 f"Texture '{entry_label}' in '{emb_file}' uses unsupported DDS format "
@@ -257,7 +241,7 @@ def load_emb_image(
         need_patch = False
         new_flags = flags
         new_linearsize = linearsize
-        if width and height:
+        if width and height and not uncompressed:
             calc_size = max(1, width // 4) * max(1, height // 4) * block_size
             if not (flags & DDSD_LINEARSIZE) or linearsize == 0:
                 new_flags |= DDSD_LINEARSIZE
@@ -280,36 +264,30 @@ def load_emb_image(
 
     image_base = base_override or (entry.name or f"EMB_{entry.index:03d}.dds")
     image_colorspace = "sRGB" if ".dyt" in image_base.lower() else "Non-Color"
-    normalized_source = _normalize_source_path(emb_path)
-    source_token = _source_token(normalized_source)
+    source_token = _source_token(emb_path)
     clean_name = _build_image_name(
         emb_path=emb_path,
-        entry_index=entry.index,
         image_base=image_base,
     )
 
     for existing_img in bpy.data.images:
         if _image_matches_emb_entry(existing_img, source_token, entry.index):
-            target_name = _create_image_name(clean_name, source_token, entry.index)
+            target_name = _free_image_name(clean_name, source_token, entry.index)
             if existing_img.name != target_name:
                 with contextlib.suppress(RuntimeError, ValueError):
                     existing_img.name = target_name
             return _force_image_colorspace(existing_img, image_colorspace)
 
-    image_name = _create_image_name(clean_name, source_token, entry.index)
+    image_name = _free_image_name(clean_name, source_token, entry.index)
 
     temp_path = None
     try:
-        base_name = (
-            os.path.basename(base_override)
-            if base_override
-            else (os.path.basename(entry.name) if entry.name else f"DATA{entry.index:03d}.dds")
-        )
+        base_name = os.path.basename(base_override or entry_label)
         base_stem, base_ext = os.path.splitext(base_name)
         if not base_ext:
             base_ext = ".dds"
-        # Use a unique temp filename to prevent Blender from resolving a stale image datablock
-        # when multiple EMBs contain DATA000-style entry names.
+        # Use a unique temp file name. Otherwise Blender can reuse an old image datablock when two
+        # EMBs have entries with the same name, like DATA000.
         temp_name = f"{source_token}_{entry.index:03d}_{base_stem}{base_ext}"
         temp_path = os.path.join(os.path.dirname(emb_path) or tempfile.gettempdir(), temp_name)
         with open(temp_path, "wb") as tmp:
@@ -332,7 +310,6 @@ def load_emb_image(
         _warn(f"Texture '{entry_label}' in '{emb_file}' failed to load in Blender and was skipped.")
         image = None
     finally:
-        # Remove the temp file after packing into Blender
         with contextlib.suppress(OSError):
             if temp_path and os.path.exists(temp_path):
                 os.remove(temp_path)
@@ -340,11 +317,12 @@ def load_emb_image(
     return image
 
 
-def _extract_dyt_lines(
+def extract_dyt_lines(
     image: bpy.types.Image,
     base_name: str,
     block_index: int = 0,
     source_token: str = "",
+    entry_index: int = 0,
 ) -> dict[str, bpy.types.Image]:
     results: dict[str, bpy.types.Image] = {}
     width, height = image.size
@@ -362,7 +340,7 @@ def _extract_dyt_lines(
     def slice_rows(src_start_row: int, rows: int) -> list[float]:
         buf: list[float] = [0.0] * (width * rows * 4)
         for r in range(rows):
-            # Blender pixel data is bottom-up, so invert to grab from the top
+            # Blender stores pixel rows from the bottom up, so flip the rows to read from the top.
             src_row = max(0, min(height - 1, height - 1 - (src_start_row + r)))
             src_off = src_row * row_stride
             dst_off = r * row_stride
@@ -371,18 +349,8 @@ def _extract_dyt_lines(
 
     labels = ["p", "r", "s", "d"]
     start_line = max(0, block_index) * 4
-
-    def _create_dyt_name(preferred_name: str) -> str:
-        candidate = preferred_name
-        token_short = (source_token or "dup")[:6]
-        attempt = 0
-        while bpy.data.images.get(candidate):
-            attempt += 1
-            if attempt == 1:
-                candidate = f"{preferred_name}_{token_short}"
-            else:
-                candidate = f"{preferred_name}_{token_short}_{attempt}"
-        return candidate
+    # The DYT entry is part of the key, so another DYT Entry Index gets new lines.
+    line_token = f"{source_token}:{entry_index}"
 
     for idx, label in enumerate(labels):
         start_row = (start_line + idx) * line_height
@@ -392,29 +360,21 @@ def _extract_dyt_lines(
         new_name = f"{base_name}_{block_index}_{label}"
         existing = bpy.data.images.get(new_name)
         if existing:
-            try:
-                valid_size = existing.size[0] == width and existing.size[1] == line_height
-                has_pixels = (
-                    bool(existing.has_data) and len(existing.pixels) >= width * line_height * 4
-                )
-                same_source = not source_token or existing.xv2_image.source_token == source_token
-            except (AttributeError, RuntimeError, TypeError, ValueError):
-                valid_size = False
-                has_pixels = False
-                same_source = False
+            valid_size = existing.size[0] == width and existing.size[1] == line_height
+            has_pixels = bool(existing.has_data) and len(existing.pixels) >= width * line_height * 4
+            same_source = existing.xv2_image.source_token == line_token
             if valid_size and has_pixels and same_source:
                 results[label] = existing
                 continue
         new_img = bpy.data.images.new(
-            _create_dyt_name(new_name),
+            _free_image_name(new_name, source_token),
             width=width,
             height=line_height,
             alpha=True,
             float_buffer=True,
         )
         new_img.pixels = buf
-        if source_token:
-            new_img.xv2_image.source_token = source_token
+        new_img.xv2_image.source_token = line_token
         new_img.pack()
         new_img = _force_image_colorspace(new_img, "sRGB")
         results[label] = new_img
@@ -424,36 +384,11 @@ def _extract_dyt_lines(
 
 def locate_emb_files(path: str) -> tuple[EMBFile | None, EMBFile | None]:
     folder = os.path.dirname(path)
-    base = os.path.basename(path)
-    stem, _ext = os.path.splitext(base)
-    parts = stem.split("_")
-    char_code = parts[0] if parts else stem
+    stem, char_code = stem_and_chara_code(path)
 
-    candidates = [
-        (False, os.path.join(folder, f"{stem}.emb")),
-        (True, os.path.join(folder, f"{stem}_dyt.emb")),
-        (True, os.path.join(folder, f"{stem}.dyt.emb")),
-        (False, os.path.join(folder, f"{char_code}.emb")),
-        (True, os.path.join(folder, f"{char_code}_dyt.emb")),
-        (True, os.path.join(folder, f"{char_code}.dyt.emb")),
-        (False, os.path.join(folder, f"{char_code}_000.emb")),
-        (True, os.path.join(folder, f"{char_code}_000_dyt.emb")),
-        (True, os.path.join(folder, f"{char_code}_000.dyt.emb")),
-    ]
-
-    main_emb = None
-    dyt_emb = None
-    for is_dyt, candidate in candidates:
-        if not os.path.exists(candidate):
-            continue
-        emb_file = read_emb(candidate)
-        if emb_file is None:
-            continue
-        if is_dyt:
-            if dyt_emb is None:
-                dyt_emb = emb_file
-        else:
-            if main_emb is None:
-                main_emb = emb_file
-
+    base_paths = [os.path.join(folder, name) for name in (stem, char_code, f"{char_code}_000")]
+    main_paths = [f"{base_path}.emb" for base_path in base_paths]
+    dyt_paths = [path for base_path in base_paths for path in dyt_emb_paths(base_path)]
+    main_emb = next(filter(None, map(read_emb, main_paths)), None)
+    dyt_emb = next(filter(None, map(read_emb, dyt_paths)), None)
     return main_emb, dyt_emb
