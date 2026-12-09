@@ -5,11 +5,10 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import mathutils
-
-from ...utils import half_to_float, read_cstring
-from ...utils.binary import f32, i16, i32, u16
-from ..ESK.ESK import ESK_Bone, ESK_File
+from ...utils import read_cstring
+from ...utils.binary import i16, i32, pad_to, u16
+from ..consts import EAN_SIGNATURE, ENDIAN_MARKER
+from ..ESK.ESK import ESK_File, read_skeleton
 
 
 class IntPrecision(enum.IntEnum):
@@ -69,21 +68,17 @@ class EANFile:
     animations: list[EANAnimation] = field(default_factory=list)
 
 
-def read_ean(path: str | Path, link_skeleton: bool = True) -> EANFile:
-    with open(path, "rb") as f:
-        data = f.read()
-    return read_ean_bytes(data, link_skeleton=link_skeleton)
+def read_ean(path: str | Path) -> EANFile:
+    return read_ean_bytes(Path(path).read_bytes())
 
 
-def read_ean_bytes(data: bytes, link_skeleton: bool = True) -> EANFile:
-    parser = _EANParser(data, link_skeleton=link_skeleton)
-    return parser.parse()
+def read_ean_bytes(data: bytes) -> EANFile:
+    return _EANParser(data).parse()
 
 
 class _EANParser:
-    def __init__(self, data: bytes, link_skeleton: bool):
+    def __init__(self, data: bytes):
         self.data = data
-        self.link_skeleton = link_skeleton
 
     def parse(self) -> EANFile:
         animation_count = u16(self.data, 18)
@@ -95,7 +90,7 @@ class _EANParser:
         is_camera = self.data[16] != 0
         i_17 = self.data[17]
 
-        skeleton = self._parse_skeleton(skeleton_offset)
+        skeleton = read_skeleton(self.data, skeleton_offset)
 
         animations: list[EANAnimation] = []
         for i in range(animation_count):
@@ -113,53 +108,6 @@ class _EANParser:
             skeleton=skeleton,
             animations=animations,
         )
-
-    def _parse_skeleton(self, offset: int) -> ESK_File:
-        skeleton = ESK_File()
-        if offset <= 0:
-            return skeleton
-
-        bone_count = i16(self.data, offset + 0)
-        bone_index_table_offset = i32(self.data, offset + 4) + offset
-        name_table_offset = i32(self.data, offset + 8) + offset
-        skinning_table_offset = i32(self.data, offset + 12) + offset
-
-        for bone_index in range(bone_count):
-            bone_index_offset = bone_index_table_offset + 8 * bone_index
-            parent_idx = i16(self.data, bone_index_offset + 0)
-            child_idx = i16(self.data, bone_index_offset + 2)
-            sibling_idx = i16(self.data, bone_index_offset + 4)
-
-            name_rel = i32(self.data, name_table_offset + 4 * bone_index)
-            name_off = offset + name_rel
-            name = read_cstring(self.data, name_off)
-
-            t_off = skinning_table_offset + 48 * bone_index
-            px, py, pz, pw, rx, ry, rz, rw, sx, sy, sz, sw = struct.unpack_from(
-                "<12f", self.data, t_off
-            )
-            position = (px * pw, py * pw, pz * pw)
-            rotation = (rw, rx, ry, rz)
-            scale = (sx * sw, sy * sw, sz * sw)
-
-            bone = ESK_Bone(
-                name=name,
-                index=bone_index,
-                matrix=mathutils.Matrix.LocRotScale(
-                    mathutils.Vector(position),
-                    mathutils.Quaternion(rotation),
-                    mathutils.Vector(scale),
-                ),
-                parent_index=parent_idx,
-                child_index=child_idx,
-                sibling_index=sibling_idx,
-            )
-            bone.position = position
-            bone.rotation = rotation
-            bone.scale = scale
-            skeleton.bones.append(bone)
-
-        return skeleton
 
     def _parse_animation(
         self, offset: int, name_offset: int, anim_index: int, skeleton: ESK_File
@@ -237,45 +185,91 @@ class _EANParser:
         index_size: IntPrecision,
         float_size: FloatPrecision,
     ) -> list[EANKeyframe]:
+        index_format = "<B" if index_size == IntPrecision._8BIT else "<H"
+        float_format = "<4e" if float_size == FloatPrecision._16BIT else "<4f"
+        index_step = struct.calcsize(index_format)
+        float_step = struct.calcsize(float_format)
         keyframes: list[EANKeyframe] = []
-        idx_off = index_offset
-        flt_off = float_offset
-
-        for _ in range(count):
-            if index_size == IntPrecision._8BIT:
-                frame = self.data[idx_off]
-                idx_off += 1
-            else:
-                frame = u16(self.data, idx_off)
-                idx_off += 2
-
-            if float_size == FloatPrecision._16BIT:
-                x = half_to_float(u16(self.data, flt_off + 0))
-                y = half_to_float(u16(self.data, flt_off + 2))
-                z = half_to_float(u16(self.data, flt_off + 4))
-                w = half_to_float(u16(self.data, flt_off + 6))
-                flt_off += 8
-            else:
-                x = f32(self.data, flt_off + 0)
-                y = f32(self.data, flt_off + 4)
-                z = f32(self.data, flt_off + 8)
-                w = f32(self.data, flt_off + 12)
-                flt_off += 16
-
+        for keyframe_index in range(count):
+            (frame,) = struct.unpack_from(
+                index_format, self.data, index_offset + keyframe_index * index_step
+            )
+            x, y, z, w = struct.unpack_from(
+                float_format, self.data, float_offset + keyframe_index * float_step
+            )
             keyframes.append(EANKeyframe(frame_index=frame, x=x, y=y, z=z, w=w))
-
         return keyframes
 
 
-__all__ = [
-    "ComponentType",
-    "EANAnimation",
-    "EANAnimationComponent",
-    "EANFile",
-    "EANKeyframe",
-    "EANNode",
-    "FloatPrecision",
-    "IntPrecision",
-    "read_ean",
-    "read_ean_bytes",
-]
+# Each node is (bone index, components) and each component is (type, i_01, i_02, keyframes),
+# with keyframes as (frame, x, y, z, w).
+def pack_animation(nodes: list, frame_count: int, end_padding: int = 0) -> bytes:
+    index_size = IntPrecision._16BIT if frame_count > 255 else IntPrecision._8BIT
+    index_format = "<H" if index_size == IntPrecision._16BIT else "<B"
+    # 16-bit floats snap root motion meters from the origin to 2 mm steps, which stutters.
+    header = (index_size, FloatPrecision._32BIT, frame_count, len(nodes), 16)
+    data = bytearray(struct.pack("<2xBBIII", *header))
+    node_table = len(data)
+    data += bytes(4 * len(nodes))
+    for node_index, (bone_index, components) in enumerate(nodes):
+        node_start = len(data)
+        struct.pack_into("<I", data, node_table + 4 * node_index, node_start)
+        data += struct.pack("<hhI", bone_index, len(components), 8)
+        component_table = len(data)
+        data += bytes(4 * len(components))
+        for component_index, (component_type, i_01, i_02, keyframes) in enumerate(components):
+            component_start = len(data)
+            relative_start = component_start - node_start
+            struct.pack_into("<I", data, component_table + 4 * component_index, relative_start)
+            data += struct.pack("<BBhIII", component_type, i_01, i_02, len(keyframes), 16, 0)
+            data += b"".join(struct.pack(index_format, keyframe[0]) for keyframe in keyframes)
+            pad_to(data, 16)
+            struct.pack_into("<I", data, component_start + 12, len(data) - component_start)
+            for _, x, y, z, w in keyframes:
+                data += struct.pack("<4f", x, y, z, w)
+    data += bytes(end_padding)
+    return bytes(data)
+
+
+def build_ean_file_bytes(
+    *,
+    version: int,
+    is_camera: bool,
+    i_17: int,
+    skeleton_bytes: bytes,
+    animations: dict[int, tuple[bytes, str]],
+    animation_alignment: int,
+) -> bytes:
+    animation_count = max(animations) + 1
+    # The skeleton, animation table and name table offsets (20, 24, 28) are set below.
+    out = bytearray(
+        struct.pack(
+            "<IHHIIBBH12x",
+            EAN_SIGNATURE,
+            ENDIAN_MARKER,
+            32,
+            version,
+            0,
+            int(is_camera),
+            i_17,
+            animation_count,
+        )
+    )
+    struct.pack_into("<I", out, 20, len(out))
+    out += skeleton_bytes
+
+    animation_table_offset = len(out)
+    struct.pack_into("<I", out, 24, animation_table_offset)
+    out += bytes(4 * animation_count)
+    for index, (anim_bytes, _) in sorted(animations.items()):
+        pad_to(out, animation_alignment)
+        struct.pack_into("<I", out, animation_table_offset + 4 * index, len(out))
+        out += anim_bytes
+
+    name_table_offset = len(out)
+    struct.pack_into("<I", out, 28, name_table_offset)
+    out += bytes(4 * animation_count)
+    for index, (_, name) in sorted(animations.items()):
+        struct.pack_into("<I", out, name_table_offset + 4 * index, len(out))
+        out += name.encode("ascii", "ignore") + b"\x00"
+    return bytes(out)

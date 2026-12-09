@@ -8,13 +8,13 @@ from pathlib import Path
 import bpy
 
 from ...utils.blender_compat import ensure_action_fcurve, iter_action_fcurves
-from ..consts import EMA_ANIM_TYPE_MAT, EMA_MAT_FLOAT32, EMA_TYPE_MAT, INTERP_LINEAR
+from ..consts import EMA_ANIM_TYPE_MAT, EMA_MAT_FLOAT32, EMA_TYPE_MAT, INTERP_LINEAR, XV2_VERSION
 from ..EMD.material_sync import PARAM_GROUP_NODES
+from ..EMM.exporter import emm_material_order
 from .EMA import EMACommand, _evaluate_command, parse_ema
 from .exporter import EmaCommand, _build_animation_record, _build_ema_file_bytes
 
 MAT_ANIMATION_NAME = "MATERIAL_ANIMATION"
-DEFAULT_MAT_EMA_VERSION = 37568
 _SOCKET_PATH = re.compile(
     r'nodes\["(?P<node>[^"]+)"\]\.inputs\[(?P<key>\d+|"[^"]+")\]\.default_value'
 )
@@ -43,7 +43,7 @@ def _command_points(command: EMACommand) -> list[tuple[int, float]]:
     keys = command.keyframes
     if all(key.interpolation == INTERP_LINEAR for key in keys):
         return [(key.time, key.value) for key in keys]
-    # The import bakes bezier keys per frame because their control point convention is not known.
+    # The import bakes bezier keys on each frame, because their control point convention is unknown.
     return [
         (frame, _evaluate_command(command, frame, keys[0].value))
         for frame in range(keys[0].time, keys[-1].time + 1)
@@ -64,10 +64,10 @@ def _write_fcurve(fcurve: bpy.types.FCurve, command: EMACommand) -> None:
 def import_mat_ema(
     path: str,
     materials: list[bpy.types.Material],
-    animation_index: int = 0,
-    warn: Callable[[str], None] | None = None,
+    animation_index: int,
+    warn: Callable[[str], None],
 ) -> int:
-    """Key the material sockets from a mat.ema. EMA frame N lands on Blender frame N."""
+    # EMA frame N lands on Blender frame N.
     ema_file = parse_ema(path)
     if ema_file.ema_type != EMA_TYPE_MAT:
         raise ValueError(f"Expected a material EMA (type {EMA_TYPE_MAT}), got {ema_file.ema_type}.")
@@ -82,8 +82,7 @@ def import_mat_ema(
         for node in animation.nodes:
             matches = materials_by_key.get(node.bone_name.lower())
             if not matches:
-                if warn:
-                    warn(f"No selected material is named '{node.bone_name}'.")
+                warn(f"No selected material is named '{node.bone_name}'.")
                 continue
             for mat in matches:
                 key = material_key(mat)
@@ -101,11 +100,10 @@ def import_mat_ema(
                     socket = _SOCKET_BY_COMMAND.get((command.parameter, command.component))
                     node_name = _find_socket_node(mat, socket) if socket else None
                     if node_name is None:
-                        if warn:
-                            warn(
-                                f"'{mat.name}' has no socket for parameter {command.parameter} "
-                                f"component {command.component}."
-                            )
+                        warn(
+                            f"'{mat.name}' has no socket for parameter {command.parameter} "
+                            f"component {command.component}."
+                        )
                         continue
                     data_path = f'nodes["{node_name}"].inputs["{socket}"].default_value'
                     _write_fcurve(ensure_action_fcurve(action, tree, data_path), command)
@@ -172,11 +170,14 @@ def _build_mat_skeleton_bytes(names: list[str]) -> bytes:
 
 def export_mat_ema(filepath: str, materials: list[bpy.types.Material]) -> tuple[bool, str | None]:
     try:
-        bone_index_by_name: dict[str, int] = {}
+        # The game matches mat.ema skeleton bones to EMM materials by index, not by name. So the
+        # skeleton lists every material in EMM order.
+        ordered = emm_material_order(materials)
+        bone_index_by_name = {material_key(mat): index for index, mat in enumerate(ordered)}
         commands_by_index: dict[int, list[EmaCommand]] = {}
         anim_names: dict[int, str] = {}
-        version = DEFAULT_MAT_EMA_VERSION
-        for mat in materials:
+        version = XV2_VERSION
+        for mat in ordered:
             key = material_key(mat)
             for action in _material_actions(mat):
                 action_props = action.xv2_action
@@ -192,12 +193,14 @@ def export_mat_ema(filepath: str, materials: list[bpy.types.Material]) -> tuple[
                         )
                     if not fcurve.keyframe_points:
                         continue
-                    bone_index = bone_index_by_name.setdefault(key, len(bone_index_by_name))
+                    bone_index = bone_index_by_name[key]
                     parameter, component = _COMMAND_BY_SOCKET[socket]
                     commands_by_index.setdefault(index, []).append(
                         (bone_index, parameter, component, _fcurve_points(fcurve))
                     )
 
+        if not commands_by_index:
+            raise ValueError("No material has keys on a MatCol or TexScrl socket.")
         animations = {
             index: _build_animation_record(
                 commands, EMA_ANIM_TYPE_MAT, EMA_MAT_FLOAT32, anim_names[index]

@@ -1,141 +1,49 @@
+import re
 import struct
+import traceback
 from collections import defaultdict
 from pathlib import Path
 
 import bpy
 import mathutils
 
-from ...utils import read_cstring
+from ...utils import is_armature, read_cstring
+from ...utils.binary import i16, u32
 from ...utils.blender_compat import iter_action_fcurves
-from ..ESK.ESK import ESK_Bone, ESK_File, new_skeleton_id, rest_scale_matrix
-from .EAN import ComponentType
+from ..consts import EAN_SIGNATURE
+from ..ESK.ESK import (
+    DEFAULT_BONE_EXTRA_BYTES,
+    ESK_File,
+    build_skeleton_bytes,
+    new_skeleton_id,
+    read_skeleton,
+    rest_scale_matrix,
+)
+from ..ESK.exporter import build_skeleton_from_armature
+from .EAN import ComponentType, build_ean_file_bytes, pack_animation
+from .names import build_action_name, split_action_name
 
-
-def _align16(buf: bytearray) -> None:
-    pad = (-len(buf)) % 16
-    if pad:
-        buf.extend(b"\x00" * pad)
-
-
-def _bone_child_sibling_indices(bones: list[ESK_Bone]) -> None:
-    for bone in bones:
-        bone.child_index = -1
-        bone.sibling_index = -1
-
-    children_by_parent: dict[int, list[int]] = defaultdict(list)
-    for bone in bones:
-        children_by_parent[bone.parent_index].append(bone.index)
-
-    for parent_idx, child_indices in children_by_parent.items():
-        if 0 <= parent_idx < len(bones) and child_indices:
-            bones[parent_idx].child_index = child_indices[0]
-        for i, child_idx in enumerate(child_indices):
-            bones[child_idx].sibling_index = (
-                child_indices[i + 1] if i + 1 < len(child_indices) else -1
-            )
-
-
-def _build_skeleton_bytes(bones: list[ESK_Bone]) -> bytes:
-    bone_count = len(bones)
-    header_size = 36
-    index_rel = header_size
-    name_rel = index_rel + bone_count * 8
-    string_off = name_rel + bone_count * 4
-
-    strings = bytearray()
-    name_offsets = []
-    for bone in bones:
-        name_offsets.append(len(strings))
-        strings.extend(bone.name.encode("ascii", "ignore") + b"\x00")
-
-    pad = (-len(strings)) % 4
-    skin_rel = string_off + len(strings) + pad
-    skeleton_len = skin_rel + 48 * bone_count
-
-    data = bytearray()
-    data.extend(struct.pack("<h", bone_count))
-    data.extend(struct.pack("<H", 0))
-    data.extend(struct.pack("<I", index_rel))
-    data.extend(struct.pack("<I", name_rel))
-    data.extend(struct.pack("<I", skin_rel))
-    data.extend(struct.pack("<I", 0))
-    data.extend(struct.pack("<I", 0))
-    data.extend(struct.pack("<I", skeleton_len))
-    data.extend(struct.pack("<Q", new_skeleton_id()))
-
-    for bone in bones:
-        data.extend(
-            struct.pack("<hhhH", bone.parent_index, bone.child_index, bone.sibling_index, 0)
-        )
-
-    for offset in name_offsets:
-        data.extend(struct.pack("<I", string_off + offset))
-    data.extend(strings)
-    if pad:
-        data.extend(b"\x00" * pad)
-
-    for bone in bones:
-        loc, rot, scale = bone.matrix.decompose()
-        data.extend(struct.pack("<4f", loc.x, loc.y, loc.z, 1.0))
-        data.extend(struct.pack("<4f", rot.x, rot.y, rot.z, rot.w))
-        data.extend(struct.pack("<4f", scale.x, scale.y, scale.z, 1.0))
-
-    return bytes(data)
-
-
-def _build_skeleton_from_armature(
-    arm_obj: bpy.types.Object,
-) -> tuple[ESK_File, bytes, dict[str, mathutils.Matrix]]:
-    esk = ESK_File()
-    bones: list[ESK_Bone] = []
-
-    rest_locals: dict[str, mathutils.Matrix] = {}
-    arm_bones = list(arm_obj.data.bones)
-
-    props = arm_obj.xv2_armature
-    root_name = props.root_name.strip() or arm_obj.name
-    root_matrix = mathutils.Matrix([props.root_matrix[row * 4 : row * 4 + 4] for row in range(4)])
-    root_bone = ESK_Bone(root_name, 0, root_matrix, -1, -1, -1)
-    bones.append(root_bone)
-
-    bone_indices = {bone.name: idx + 1 for idx, bone in enumerate(arm_bones)}
-
-    for idx, bone in enumerate(arm_bones):
-        parent_idx = bone_indices.get(bone.parent.name, 0) if bone.parent else 0
-        local_mat = (
-            bone.parent.matrix_local.inverted() @ bone.matrix_local
-            if bone.parent
-            else bone.matrix_local.copy()
-        )
-        rest_locals[bone.name] = local_mat.copy()
-        esk_bone = ESK_Bone(bone.name, idx + 1, local_mat, parent_idx, -1, -1)
-        bones.append(esk_bone)
-
-    _bone_child_sibling_indices(bones)
-    esk.bones = bones
-
-    skeleton_bytes = _build_skeleton_bytes(bones)
-    return esk, skeleton_bytes, rest_locals
+COMPONENT_PATHS = {
+    "location": ComponentType.Position,
+    "rotation_quaternion": ComponentType.Rotation,
+    "scale": ComponentType.Scale,
+}
 
 
 def _collect_actions(bone_names: set[str]) -> list[bpy.types.Action]:
     actions: list[bpy.types.Action] = []
-    seen = set()
     for act in bpy.data.actions:
-        if act.name in seen:
-            continue
         for fc in iter_action_fcurves(act):
             if not fc.data_path.startswith('pose.bones["'):
                 continue
-            name = fc.data_path.split('"')[1]
-            if name in bone_names:
+            if fc.data_path.split('"')[1] in bone_names:
                 actions.append(act)
-                seen.add(act.name)
                 break
     return actions
 
 
-def _load_source_ean_template(source_path: str) -> dict[str, object] | None:
+# Returns (version, i17, skeleton bytes, skeleton, rest locals), or None.
+def _load_source_ean_template(source_path: str) -> tuple | None:
     try:
         if not source_path:
             return None
@@ -144,118 +52,26 @@ def _load_source_ean_template(source_path: str) -> dict[str, object] | None:
             return None
 
         data = source_file.read_bytes()
-        if len(data) < 32 or data[0:4] != b"#EAN":
+        if len(data) < 32 or u32(data, 0) != EAN_SIGNATURE:
             return None
 
-        version = struct.unpack_from("<I", data, 8)[0]
-        i17 = int(data[17])
-        animation_count = struct.unpack_from("<H", data, 18)[0]
-        skeleton_offset = struct.unpack_from("<I", data, 20)[0]
-        animation_table_offset = struct.unpack_from("<I", data, 24)[0]
+        version = u32(data, 8)
+        skeleton_offset, animation_table_offset = struct.unpack_from("<II", data, 20)
         if skeleton_offset <= 0 or animation_table_offset <= skeleton_offset:
             return None
         if animation_table_offset > len(data):
             return None
 
-        bone_count = struct.unpack_from("<h", data, skeleton_offset + 0)[0]
-        name_table_offset = struct.unpack_from("<I", data, skeleton_offset + 8)[0] + skeleton_offset
-        if bone_count < 0 or name_table_offset <= 0:
+        bone_count = i16(data, skeleton_offset + 0)
+        name_table_offset = u32(data, skeleton_offset + 8) + skeleton_offset
+        if bone_count < 0 or name_table_offset + bone_count * 4 > len(data):
             return None
-        if name_table_offset + bone_count * 4 > len(data):
-            return None
+        source_esk = read_skeleton(data, skeleton_offset)
+        rest_locals = {bone.name: bone.matrix.copy() for bone in source_esk.bones}
 
-        source_esk = ESK_File()
-        source_rest_locals: dict[str, mathutils.Matrix] = {}
-        index_table_offset = (
-            struct.unpack_from("<I", data, skeleton_offset + 4)[0] + skeleton_offset
-        )
-        skinning_table_offset = (
-            struct.unpack_from("<I", data, skeleton_offset + 12)[0] + skeleton_offset
-        )
-        for bone_index in range(bone_count):
-            bone_index_offset = index_table_offset + 8 * bone_index
-            parent_idx = struct.unpack_from("<h", data, bone_index_offset + 0)[0]
-            child_idx = struct.unpack_from("<h", data, bone_index_offset + 2)[0]
-            sibling_idx = struct.unpack_from("<h", data, bone_index_offset + 4)[0]
-            name_rel = struct.unpack_from("<I", data, name_table_offset + 4 * bone_index)[0]
-            name_off = skeleton_offset + name_rel
-            if not (0 <= name_off < len(data)):
-                return None
-            bone_name = read_cstring(data, name_off)
-
-            t_off = skinning_table_offset + 48 * bone_index
-            px, py, pz, pw, rx, ry, rz, rw, sx, sy, sz, sw = struct.unpack_from("<12f", data, t_off)
-            pos = mathutils.Vector((px, py, pz)) * pw
-            rot = mathutils.Quaternion((rw, rx, ry, rz))
-            scl = mathutils.Vector((sx, sy, sz)) * sw
-            local_mat = mathutils.Matrix.LocRotScale(pos, rot, scl)
-            source_rest_locals[bone_name] = local_mat.copy()
-            source_esk.bones.append(
-                ESK_Bone(
-                    bone_name,
-                    bone_index,
-                    local_mat,
-                    parent_idx,
-                    child_idx,
-                    sibling_idx,
-                )
-            )
-
-        float_size = 1
-        if animation_count > 0:
-            for anim_idx in range(animation_count):
-                anim_ptr = struct.unpack_from("<I", data, animation_table_offset + 4 * anim_idx)[0]
-                if anim_ptr <= 0 or anim_ptr + 4 > len(data):
-                    continue
-                source_float_size = int(data[anim_ptr + 3])
-                if source_float_size in (1, 2):
-                    float_size = source_float_size
-                break
-
-        return {
-            "version": version,
-            "i17": i17,
-            "skeleton_bytes": data[skeleton_offset:animation_table_offset],
-            "float_size": float_size,
-            "esk": source_esk,
-            "rest_locals": source_rest_locals,
-        }
+        skeleton_bytes = data[skeleton_offset:animation_table_offset]
+        return version, data[17], skeleton_bytes, source_esk, rest_locals
     except (OSError, struct.error, TypeError, ValueError):
-        return None
-
-
-def _parse_anim_meta(action_name: str, fallback_idx: int) -> tuple[int, str]:
-    parts = action_name.split("|")
-    anim_idx = fallback_idx
-    anim_name = action_name
-    if len(parts) >= 2:
-        try:
-            anim_idx = int(parts[1])
-        except ValueError:
-            anim_idx = fallback_idx
-    if len(parts) >= 3:
-        anim_name = parts[2]
-    return anim_idx, anim_name
-
-
-def _is_character_action_name(action_name: str) -> bool:
-    parts = action_name.split("|")
-    if len(parts) < 3:
-        return False
-    try:
-        int(parts[1])
-    except ValueError:
-        return False
-    return True
-
-
-def _parse_action_index(action_name: str) -> int | None:
-    parts = action_name.split("|")
-    if len(parts) < 2:
-        return None
-    try:
-        return int(parts[1])
-    except ValueError:
         return None
 
 
@@ -263,22 +79,18 @@ def action_anim_index(action: bpy.types.Action, fallback_idx: int) -> int:
     idx = action.xv2_action.ean_index
     if idx >= 0:
         return idx
-    anim_idx, _ = _parse_anim_meta(action.name, fallback_idx)
-    return anim_idx
+    parts = split_action_name(action.name)
+    return fallback_idx if parts is None else parts[1]
 
 
 def _action_sort_key(action: bpy.types.Action) -> tuple:
     idx = action.xv2_action.ean_index
     if idx >= 0:
         return (0, idx, action.name)
-    name_idx = _parse_action_index(action.name)
-    if name_idx is not None:
-        return (1, name_idx, action.name)
+    parts = split_action_name(action.name)
+    if parts is not None:
+        return (1, parts[1], action.name)
     return (2, action.name)
-
-
-def _pack_half(val: float) -> bytes:
-    return struct.pack("<e", val)
 
 
 def _patch_skeleton_rest_transforms(
@@ -290,9 +102,9 @@ def _patch_skeleton_rest_transforms(
         if len(data) < 36:
             return skeleton_bytes
 
-        bone_count = struct.unpack_from("<h", data, 0)[0]
-        name_rel = struct.unpack_from("<I", data, 8)[0]
-        skin_rel = struct.unpack_from("<I", data, 12)[0]
+        bone_count = i16(data, 0)
+        name_rel = u32(data, 8)
+        skin_rel = u32(data, 12)
         if bone_count <= 0:
             return skeleton_bytes
         if name_rel <= 0 or skin_rel <= 0:
@@ -303,7 +115,7 @@ def _patch_skeleton_rest_transforms(
             return skeleton_bytes
 
         for bone_index in range(bone_count):
-            name_off_rel = struct.unpack_from("<I", data, name_rel + 4 * bone_index)[0]
+            name_off_rel = u32(data, name_rel + 4 * bone_index)
             if not (0 <= name_off_rel < len(data)):
                 continue
             bone_name = read_cstring(data, name_off_rel)
@@ -322,9 +134,8 @@ def _patch_skeleton_rest_transforms(
                 continue
 
             loc, rot, scale = local_mat.decompose()
-            struct.pack_into("<4f", data, t_off + 0, loc.x, loc.y, loc.z, 1.0)
-            struct.pack_into("<4f", data, t_off + 16, rot.x, rot.y, rot.z, rot.w)
-            struct.pack_into("<4f", data, t_off + 32, scale.x, scale.y, scale.z, 1.0)
+            transform = (*loc, 1.0, rot.x, rot.y, rot.z, rot.w, *scale, 1.0)
+            struct.pack_into("<12f", data, t_off, *transform)
 
         return bytes(data)
     except (struct.error, TypeError, ValueError):
@@ -338,57 +149,87 @@ def _build_animation_bytes(
     rest_locals: dict[str, mathutils.Matrix],
     depsgraph: bpy.types.Depsgraph,
     add_dummy_rest: bool = False,
-    float_size: int = 1,
     bake_visual_keying: bool = True,
 ) -> bytes:
     scene = bpy.context.scene
     original_frame = scene.frame_current
-    original_action = arm_obj.animation_data.action if arm_obj.animation_data else None
 
-    frames_by_bone: dict[str, dict[str, set[int]]] = defaultdict(
-        lambda: {"pos": set(), "rot": set(), "scl": set()}
+    frames_by_bone: dict[str, dict[ComponentType, set[int]]] = defaultdict(
+        lambda: {comp_type: set() for comp_type in COMPONENT_PATHS.values()}
     )
     global_frames: set[int] = set()
+    esk_bone_names = {bone.name for bone in esk.bones if bone.index != 0}
+    action_paths: set[str] = set()
+    keyed_bones: set[str] = set()
 
     for fc in iter_action_fcurves(action):
+        action_paths.add(fc.data_path)
         if not fc.data_path.startswith('pose.bones["'):
             continue
         bone_name = fc.data_path.split('"')[1]
-        target = None
-        path_tail = fc.data_path.rsplit(".", 1)[-1]
-        match path_tail:
-            case "location":
-                target = "pos"
-            case "rotation_quaternion":
-                target = "rot"
-            case "scale":
-                target = "scl"
+        keyed_bones.add(bone_name)
+        if bone_name not in esk_bone_names:
+            continue
+        target = COMPONENT_PATHS.get(fc.data_path.rsplit(".", 1)[-1])
         if target is None:
             continue
         frames = {int(round(pt.co.x)) for pt in fc.keyframe_points}
         frames_by_bone[bone_name][target].update(frames)
         global_frames.update(frames)
 
-    # Visual keying: a constrained or IK bone only moves through pose.bones[*].matrix, so sample
-    # every frame in the action range to bake that motion (and eased curves) into the export.
+    # A constrained or IK bone moves only through pose.bones[*].matrix. So sample every frame of the
+    # action to bake that motion and eased curves.
     visual_bones: set[str] = set()
     if bake_visual_keying:
-        esk_bone_names = {bone.name for bone in esk.bones if bone.index != 0}
+        drivers = arm_obj.animation_data.drivers if arm_obj.animation_data else ()
+        # A switch driver reads one channel, like location[0]. Action F-curves have no index.
+        driver_inputs = {
+            fc.data_path: [
+                re.sub(r"\[\d+\]$", "", target.data_path)
+                for variable in fc.driver.variables
+                for target in variable.targets
+            ]
+            for fc in drivers
+        }
+        identity = mathutils.Matrix()
+
+        def influence_animated(constraint) -> bool:
+            path = constraint.path_from_id("influence")
+            inputs = driver_inputs.get(path, ())
+            return path in action_paths or any(source in action_paths for source in inputs)
+
+        # A constraint at influence 0 does nothing unless the action animates its influence or
+        # the switch that drives it. Skipping it keeps FK actions sparse.
+        def moves_bone(constraint) -> bool:
+            if constraint.mute:
+                return False
+            if constraint.influence <= 0 and not influence_animated(constraint):
+                return False
+            # An unkeyed control at rest adds no local rotation.
+            if (
+                constraint.type == "COPY_ROTATION"
+                and constraint.mix_mode == "ADD"
+                and constraint.owner_space == constraint.target_space == "LOCAL"
+            ):
+                control = arm_obj.pose.bones.get(constraint.subtarget)
+                return (
+                    control is None
+                    or control.matrix_basis != identity
+                    or constraint.subtarget in keyed_bones
+                )
+            return True
+
         constrained_bones = {
             pbone.name
             for pbone in arm_obj.pose.bones
-            if pbone.name in esk_bone_names and len(pbone.constraints) > 0
+            if pbone.name in esk_bone_names and any(map(moves_bone, pbone.constraints))
         }
         export_bones = set(frames_by_bone.keys()) | constrained_bones
         if export_bones:
             key_frames = set(global_frames)
             curve_range = getattr(action, "curve_frame_range", None) or action.frame_range
-            try:
-                range_start = int(round(curve_range[0]))
-                range_end = int(round(curve_range[1]))
-            except (AttributeError, TypeError, ValueError):
-                range_start = min(key_frames) if key_frames else 0
-                range_end = max(key_frames) if key_frames else 0
+            range_start = int(round(curve_range[0]))
+            range_end = int(round(curve_range[1]))
             if key_frames:
                 range_start = min(range_start, min(key_frames))
                 range_end = max(range_end, max(key_frames))
@@ -396,9 +237,9 @@ def _build_animation_bytes(
             range_end = max(range_end, range_start)
             dense_frames = set(range(range_start, range_end + 1))
             for bone_name in export_bones:
-                frames_by_bone[bone_name]["pos"] = set(dense_frames)
-                frames_by_bone[bone_name]["rot"] = set(dense_frames)
-                frames_by_bone[bone_name]["scl"] = set(dense_frames)
+                frames_by_bone[bone_name] = {
+                    comp_type: set(dense_frames) for comp_type in COMPONENT_PATHS.values()
+                }
             global_frames.update(dense_frames)
             visual_bones = export_bones
 
@@ -408,29 +249,23 @@ def _build_animation_bytes(
             if bone.index == 0:
                 continue
             bone_frames = frames_by_bone[bone.name]
-            if bone_frames["pos"] or bone_frames["rot"] or bone_frames["scl"]:
+            if any(bone_frames.values()):
                 continue
             dummy_bones.add(bone.name)
-            bone_frames["pos"].add(0)
-            bone_frames["rot"].add(0)
-            bone_frames["scl"].add(0)
+            for frames in bone_frames.values():
+                frames.add(0)
             global_frames.add(0)
 
     if not global_frames:
-        scene.frame_set(original_frame)
-        if arm_obj.animation_data:
-            arm_obj.animation_data.action = original_action
         return b""
 
     frame_count = max(global_frames) + 1
-    index_size = 1 if frame_count > 255 else 0
-    float_size = 2 if int(float_size) == 2 else 1
 
-    # Map frames to bones to minimize frame_set calls.
+    # Group the bones by frame, so frame_set runs once for each frame.
     frames_to_bones: dict[int, list[str]] = defaultdict(list)
     sample_frames_by_bone: dict[str, set[int]] = {}
     for bone_name, comp_frames in frames_by_bone.items():
-        sample_frames = comp_frames["pos"] | comp_frames["rot"] | comp_frames["scl"]
+        sample_frames = set().union(*comp_frames.values())
         if not sample_frames:
             continue
         sample_frames_by_bone[bone_name] = sample_frames
@@ -454,15 +289,14 @@ def _build_animation_bytes(
             )
     for frame in sorted(frames_to_bones.keys()):
         scene.frame_set(frame)
-        if hasattr(bpy.context.view_layer, "update"):
-            bpy.context.view_layer.update()
+        bpy.context.view_layer.update()
         arm_eval = arm_obj.evaluated_get(depsgraph)
         for bone_name in frames_to_bones[frame]:
             pbone = arm_eval.pose.bones.get(bone_name)
             if pbone is None:
                 continue
             if bone_name in visual_bones:
-                # Visual transform relative to the parent's pose (includes constraints/IK).
+                # The visual transform relative to the parent pose, with constraints and IK.
                 parent = pbone.parent
                 parent_mat = parent.matrix if parent else mathutils.Matrix.Identity(4)
                 baked_local = parent_mat.inverted_safe() @ pbone.matrix
@@ -480,75 +314,29 @@ def _build_animation_bytes(
             loc, rot, scl = baked_local.decompose()
             samples[bone_name][frame] = (loc, rot, scl)
 
-    if dummy_bones:
-        for bone_name in dummy_bones:
-            rest_local = rest_locals.get(bone_name, mathutils.Matrix.Identity(4))
-            loc, rot, scl = rest_local.decompose()
-            samples[bone_name][0] = (loc, rot, scl)
+    for bone_name in dummy_bones:
+        rest_local = rest_locals.get(bone_name, mathutils.Matrix.Identity(4))
+        samples[bone_name][0] = rest_local.decompose()
 
-    nodes: list[
-        tuple[int, list[tuple[int, int, int, list[tuple[int, float, float, float, float]]]]]
-    ] = []
-
+    nodes = []
     for bone in esk.bones:
         if bone.index == 0:
             continue  # skip the dummy root
-        pbone = arm_obj.pose.bones.get(bone.name)
-        if pbone is None:
+        if arm_obj.pose.bones.get(bone.name) is None:
             continue
-
-        pos_frames = frames_by_bone[bone.name]["pos"]
-        rot_frames = frames_by_bone[bone.name]["rot"]
-        scale_frames = frames_by_bone[bone.name]["scl"]
-        sample_frames = sample_frames_by_bone.get(bone.name)
-        if not sample_frames:
+        if not sample_frames_by_bone.get(bone.name):
             continue
-
-        comps: list[tuple[int, int, int, list[tuple[int, float, float, float, float]]]] = []
-
-        bone_name = bone.name
-
-        def build_component(
-            comp_type: ComponentType,
-            frames: set[int],
-            pad_last: bool = True,
-            *,
-            bone_name_ref: str = bone_name,
-        ):
-            if not frames:
-                return None
-            keyframes = []
-            for f in sorted(frames):
-                loc, rot, scl = samples[bone_name_ref][f]
-                match comp_type:
-                    case ComponentType.Position:
-                        vals = (loc.x, loc.y, loc.z, 1.0)
-                    case ComponentType.Rotation:
-                        vals = (rot.x, rot.y, rot.z, rot.w)
-                    case _:
-                        vals = (scl.x, scl.y, scl.z, 1.0)
-                keyframes.append((f, *vals))
-
-            end_frame = frame_count - 1
+        pad_last = bone.name not in dummy_bones
+        comps = [
+            (comp_type, 7, 0, _component_keyframes(samples[bone.name], comp_type, frames))
+            for comp_type, frames in frames_by_bone[bone.name].items()
+            if frames
+        ]
+        for _comp_type, _i01, _i02, keyframes in comps:
             if keyframes[0][0] != 0:
-                first_vals = keyframes[0][1:]
-                keyframes.insert(0, (0, *first_vals))
-            if pad_last and keyframes[-1][0] != end_frame:
-                last_vals = keyframes[-1][1:]
-                keyframes.append((end_frame, *last_vals))
-
-            return comp_type, 7, 0, keyframes
-
-        dummy_only = bone.name in dummy_bones
-        for comp_type, frames in (
-            (ComponentType.Position, pos_frames),
-            (ComponentType.Rotation, rot_frames),
-            (ComponentType.Scale, scale_frames),
-        ):
-            comp = build_component(comp_type, frames, pad_last=not dummy_only)
-            if comp:
-                comps.append(comp)
-
+                keyframes.insert(0, (0, *keyframes[0][1:]))
+            if pad_last and keyframes[-1][0] != frame_count - 1:
+                keyframes.append((frame_count - 1, *keyframes[-1][1:]))
         if comps:
             nodes.append((bone.index, comps))
 
@@ -556,121 +344,72 @@ def _build_animation_bytes(
 
     if not nodes:
         return b""
-
-    anim = bytearray()
-    anim.extend(b"\x00\x00")
-    anim.append(index_size)
-    anim.append(float_size)
-    anim.extend(struct.pack("<I", frame_count))
-    anim.extend(struct.pack("<I", len(nodes)))
-    anim.extend(struct.pack("<I", 16 if nodes else 0))
-
-    node_table_offset = len(anim)
-    for _ in nodes:
-        anim.extend(b"\x00\x00\x00\x00")
-
-    for node_idx, (bone_idx, comps) in enumerate(nodes):
-        node_start = len(anim)
-        anim[node_table_offset + 4 * node_idx : node_table_offset + 4 * node_idx + 4] = struct.pack(
-            "<I", node_start
-        )
-        anim.extend(struct.pack("<h", bone_idx))
-        anim.extend(struct.pack("<h", len(comps)))
-        anim.extend(struct.pack("<I", 8 if comps else 0))
-
-        comp_table_offset = len(anim)
-        for _ in comps:
-            anim.extend(b"\x00\x00\x00\x00")
-
-        for comp_idx, (ctype, i01, i02, keyframes) in enumerate(comps):
-            comp_start = len(anim)
-            anim[comp_table_offset + 4 * comp_idx : comp_table_offset + 4 * comp_idx + 4] = (
-                struct.pack("<I", comp_start - node_start)
-            )
-
-            anim.extend(struct.pack("<BBhI", ctype, i01, i02, len(keyframes)))
-            anim.extend(struct.pack("<II", 0, 0))
-
-            idx_offset = len(anim)
-            for frame_idx, *_vals in keyframes:
-                if index_size == 0:
-                    anim.extend(struct.pack("<B", frame_idx))
-                else:
-                    anim.extend(struct.pack("<H", frame_idx))
-
-            _align16(anim)
-
-            float_offset = len(anim)
-            for _, x, y, z, w in keyframes:
-                if float_size == 1:
-                    anim.extend(_pack_half(x))
-                    anim.extend(_pack_half(y))
-                    anim.extend(_pack_half(z))
-                    anim.extend(_pack_half(w))
-                else:
-                    anim.extend(struct.pack("<4f", x, y, z, w))
-
-            anim[comp_start + 8 : comp_start + 12] = struct.pack("<I", idx_offset - comp_start)
-            anim[comp_start + 12 : comp_start + 16] = struct.pack("<I", float_offset - comp_start)
-
-    anim.extend(b"\x00" * 12)
-
-    # Restore original action and frame
-    scene.frame_set(original_frame)
-    if arm_obj.animation_data:
-        arm_obj.animation_data.action = original_action
-    return bytes(anim)
+    return pack_animation(nodes, frame_count, end_padding=12)
 
 
-def export_ean(
-    filepath: str,
+def _component_keyframes(bone_samples, comp_type: ComponentType, frames: set[int]) -> list[tuple]:
+    keyframes = []
+    for frame in sorted(frames):
+        loc, rot, scl = bone_samples[frame]
+        if comp_type == ComponentType.Rotation:
+            keyframes.append((frame, rot.x, rot.y, rot.z, rot.w))
+        else:
+            vector = loc if comp_type == ComponentType.Position else scl
+            keyframes.append((frame, vector.x, vector.y, vector.z, 1.0))
+    return keyframes
+
+
+def build_ean_bytes(
     arm_obj: bpy.types.Object,
     add_dummy_rest: bool = False,
     bake_visual_keying: bool = True,
-) -> tuple[bool, str | None]:
-    if arm_obj is None or arm_obj.type != "ARMATURE":
-        return False, "Select an armature to export."
+) -> tuple[bytes | None, str | None]:
+    if not is_armature(arm_obj):
+        return None, "Select an armature to export."
 
     original_action = None
     restore_action = False
 
     try:
-        esk, skeleton_bytes, rest_locals = _build_skeleton_from_armature(arm_obj)
+        esk = build_skeleton_from_armature(arm_obj)
+        rest_locals = {bone.name: bone.matrix for bone in esk.bones[1:]}
         props = arm_obj.xv2_armature
         header_version = props.ean_version & 0xFFFFFFFF
         header_i17 = props.ean_i17
-        preferred_float_size = 1
-        template_path = props.ean_template_path.strip()
-        source_template = _load_source_ean_template(template_path)
+        source_template = _load_source_ean_template(props.ean_template_path.strip())
         if source_template:
-            template_skeleton = source_template.get("skeleton_bytes")
-            source_esk = source_template.get("esk")
-            source_rest_locals = source_template.get("rest_locals")
-            if isinstance(template_skeleton, (bytes, bytearray)):
-                skeleton_bytes = bytes(template_skeleton)
-            if isinstance(source_esk, ESK_File) and source_esk.bones:
+            (
+                header_version,
+                header_i17,
+                skeleton_bytes,
+                source_esk,
+                source_rest_locals,
+            ) = source_template
+            if source_esk.bones:
                 esk = source_esk
-            if isinstance(source_rest_locals, dict):
-                merged_rest_locals = dict(source_rest_locals)
-                merged_rest_locals.update(rest_locals)
-                rest_locals = merged_rest_locals
-            header_version = int(source_template.get("version", header_version))
-            header_i17 = int(source_template.get("i17", header_i17))
-            preferred_float_size = int(source_template.get("float_size", preferred_float_size))
+            rest_locals = {**source_rest_locals, **rest_locals}
+        else:
+            skeleton_bytes = build_skeleton_bytes(
+                esk.bones,
+                0,
+                new_skeleton_id(),
+                alignment=4,
+                extra_bytes=DEFAULT_BONE_EXTRA_BYTES * len(esk.bones),
+            )
         skeleton_bytes = _patch_skeleton_rest_transforms(
             skeleton_bytes,
             rest_locals,
         )
         actual_bone_names = {b.name for b in esk.bones if b.index != 0}
 
-        collected_actions = _collect_actions(actual_bone_names)
-        actions = [act for act in collected_actions if _is_character_action_name(act.name)]
+        collected_actions = _collect_actions(actual_bone_names | set(arm_obj.data.bones.keys()))
+        actions = [act for act in collected_actions if split_action_name(act.name)]
         if not collected_actions:
-            return False, f"No actions with pose bone keyframes found on armature {arm_obj.name}."
+            return None, f"No actions with pose bone keyframes found on armature {arm_obj.name}."
         if not actions:
             arm_name = arm_obj.name or "Armature"
-            example_name = f"{arm_name}|0|Idle"
-            return False, (
+            example_name = build_action_name(arm_name, 0, "Idle")
+            return None, (
                 f"Actions must be named '<prefix>|<index>|<label>' (e.g. {example_name})."
             )
         armature_prefixed_actions = [a for a in actions if a.name.startswith(f"{arm_obj.name}|")]
@@ -686,11 +425,10 @@ def export_ean(
         max_index = -1
         for fallback_idx, act in enumerate(sorted(actions, key=_action_sort_key)):
             anim_index = action_anim_index(act, fallback_idx)
-            _, anim_label = _parse_anim_meta(act.name, fallback_idx)
+            anim_label = split_action_name(act.name)[2]
 
             arm_obj.animation_data.action = act
-            if hasattr(bpy.context.view_layer, "update"):
-                bpy.context.view_layer.update()
+            bpy.context.view_layer.update()
 
             anim_bytes = _build_animation_bytes(
                 act,
@@ -699,7 +437,6 @@ def export_ean(
                 rest_locals,
                 bpy.context.view_layer.depsgraph,
                 add_dummy_rest=add_dummy_rest,
-                float_size=preferred_float_size,
                 bake_visual_keying=bake_visual_keying,
             )
             if not anim_bytes:
@@ -709,68 +446,39 @@ def export_ean(
 
         if max_index < 0:
             return (
-                False,
+                None,
                 "Animations were found but none had exportable keyframes on pose bones "
                 "(location/rotation/scale).",
             )
 
-        animation_count = max_index + 1
-
-        out = bytearray([35, 69, 65, 78, 254, 255, 32, 0])
-        out.extend(struct.pack("<I", header_version))
-        out.extend(b"\x00\x00\x00\x00")
-        out.append(0)  # is_camera
-        out.append(header_i17 & 0xFF)
-        out.extend(struct.pack("<H", animation_count))
-        out.extend(b"\x00" * 12)
-
-        skeleton_offset = len(out)
-        out[20:24] = struct.pack("<I", skeleton_offset)
-        out.extend(skeleton_bytes)
-
-        if animation_count > 0:
-            out[24:28] = struct.pack("<I", len(out))
-            animation_table_offset = len(out)
-            for _ in range(animation_count):
-                out.extend(b"\x00\x00\x00\x00")
-
-            for idx in range(animation_count):
-                entry = animations_by_index.get(idx)
-                if not entry:
-                    continue
-                anim_bytes, _ = entry
-                _align16(out)
-                out[animation_table_offset + 4 * idx : animation_table_offset + 4 * idx + 4] = (
-                    struct.pack("<I", len(out))
-                )
-                out.extend(anim_bytes)
-
-            out[28:32] = struct.pack("<I", len(out))
-            name_table_offset = len(out)
-            for _ in range(animation_count):
-                out.extend(b"\x00\x00\x00\x00")
-
-            for idx in range(animation_count):
-                entry = animations_by_index.get(idx)
-                if not entry:
-                    continue
-                _, anim_label = entry
-                out[name_table_offset + 4 * idx : name_table_offset + 4 * idx + 4] = struct.pack(
-                    "<I", len(out)
-                )
-                out.extend(anim_label.encode("ascii", "ignore"))
-                out.append(0)
-
-        Path(filepath).write_bytes(out)
-        return True, None
+        ean_bytes = build_ean_file_bytes(
+            version=header_version,
+            is_camera=False,
+            i_17=header_i17 & 0xFF,
+            skeleton_bytes=skeleton_bytes,
+            animations=animations_by_index,
+            animation_alignment=16,
+        )
+        return ean_bytes, None
     except (RuntimeError, OSError, ValueError, TypeError, struct.error) as exc:
-        import traceback
-
         traceback.print_exc()
-        return False, f"Unexpected error while exporting: {exc}"
+        return None, f"Unexpected error while exporting: {exc}"
     finally:
         if restore_action and getattr(arm_obj, "animation_data", None):
             arm_obj.animation_data.action = original_action
 
 
-__all__ = ["export_ean"]
+def export_ean(
+    filepath: str,
+    arm_obj: bpy.types.Object,
+    add_dummy_rest: bool = False,
+    bake_visual_keying: bool = True,
+) -> tuple[bool, str | None]:
+    data, error = build_ean_bytes(arm_obj, add_dummy_rest, bake_visual_keying)
+    if data is None:
+        return False, error
+    try:
+        Path(filepath).write_bytes(data)
+    except OSError as exc:
+        return False, f"Unexpected error while exporting: {exc}"
+    return True, None

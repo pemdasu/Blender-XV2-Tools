@@ -5,12 +5,20 @@ import os
 import bpy
 import mathutils
 
-from ...ui import link_scd_armatures
+from ...utils import is_armature, new_empty
 from ...utils.blender_warnings import warn_on_error
-from ..ESK import build_armature
+from ..consts import CAMERA_FOV_AT_SCALE_1
+from ..ESK import build_armature, esk_armature_name, link_scd_armatures, orient_armature
 from ..ESK.ESK import rest_scale_matrix
+from ..ESK.rig import SWITCHES, is_rig_bone, switch_bone
 from ..props import to_s32
 from .EAN import ComponentType, EANAnimation, EANFile, EANNode, read_ean
+from .names import (
+    CAMERA_SENSOR_SIZE,
+    CAMERA_TARGET_NAME,
+    build_action_name,
+    camera_action_names,
+)
 
 
 def _find_cam_node(anim: EANAnimation) -> EANNode | None:
@@ -21,17 +29,11 @@ def _find_cam_node(anim: EANAnimation) -> EANNode | None:
 
 
 def _find_target_node(anim: EANAnimation, cam_node: EANNode | None) -> EANNode | None:
-    preferred_names = {"CameraTarget"}
-    for node in anim.nodes:
-        if cam_node is not None and node is cam_node:
-            continue
-        if node.bone_name.lower() in preferred_names:
+    others = [node for node in anim.nodes if node is not cam_node]
+    for node in others:
+        if node.bone_name.lower() == CAMERA_TARGET_NAME.lower():
             return node
-    for node in anim.nodes:
-        if cam_node is not None and node is cam_node:
-            continue
-        return node
-    return cam_node
+    return others[0] if others else cam_node
 
 
 def _map_vec(x: float, y: float, z: float) -> tuple[float, float, float]:
@@ -39,94 +41,32 @@ def _map_vec(x: float, y: float, z: float) -> tuple[float, float, float]:
 
 
 def _get_component(node: EANNode, comp_type: ComponentType):
-    for comp in node.components:
-        if comp.type == comp_type:
-            return comp
-    return None
+    return next((comp for comp in node.components if comp.type == comp_type), None)
 
 
-def _create_skeleton_matrices(esk) -> None:
-    for bone in esk.bones:
-        if getattr(bone, "matrix", None) is not None:
-            continue
-        pos = getattr(bone, "position", (0.0, 0.0, 0.0))
-        rot = getattr(bone, "rotation", (1.0, 0.0, 0.0, 0.0))
-        scale = getattr(bone, "scale", (1.0, 1.0, 1.0))
-        quat = mathutils.Quaternion((rot[0], rot[1], rot[2], rot[3]))
-        bone.matrix = mathutils.Matrix.LocRotScale(
-            mathutils.Vector(pos),
-            quat,
-            mathutils.Vector(scale),
-        )
-
-
-def _build_rest_from_esk(
-    esk,
-) -> tuple[dict[str, mathutils.Matrix], dict[str, mathutils.Matrix]]:
-    _create_skeleton_matrices(esk)
-    abs_mats: dict[str, mathutils.Matrix] = {}
-    local_mats: dict[str, mathutils.Matrix] = {}
-
-    def compute_abs(bone) -> mathutils.Matrix:
-        if bone.name in abs_mats:
-            return abs_mats[bone.name]
-        mat_local = (
-            bone.matrix.copy() if getattr(bone, "matrix", None) else mathutils.Matrix.Identity(4)
-        )
-        if 0 <= bone.parent_index < len(esk.bones):
-            parent = esk.bones[bone.parent_index]
-            parent_abs = compute_abs(parent)
-            abs_mats[bone.name] = parent_abs @ mat_local
-        else:
-            abs_mats[bone.name] = mat_local
-        local_mats[bone.name] = mat_local
-        return abs_mats[bone.name]
-
-    for b in esk.bones:
-        compute_abs(b)
-
-    return abs_mats, local_mats
-
-
-def _get_rest_matrices(
+def _get_armature(
     ean: EANFile,
     target_armature: bpy.types.Object | None,
     transform_ref: bpy.types.Object | None = None,
     preserve_bone_axes: bool = False,
-) -> tuple[
-    bpy.types.Object | None,
-    dict[str, mathutils.Matrix],  # ean local
-]:
-    _, ean_local = _build_rest_from_esk(ean.skeleton)
+) -> bpy.types.Object:
+    if is_armature(target_armature):
+        return target_armature
 
-    armature_obj = (
-        target_armature if target_armature and target_armature.type == "ARMATURE" else None
+    arm_name = esk_armature_name(ean.skeleton)
+    armature_obj = build_armature(
+        ean.skeleton,
+        armature_name=arm_name,
+        preserve_bone_axes=preserve_bone_axes,
     )
-
-    # If no armature was selected, build one from the embedded EAN skeleton.
-    if armature_obj is None:
-        _create_skeleton_matrices(ean.skeleton)
-        arm_name = ean.skeleton.bones[0].name if ean.skeleton.bones else "Armature"
-        armature_obj = build_armature(
-            ean.skeleton,
-            armature_name=arm_name,
-            preserve_bone_axes=preserve_bone_axes,
-        )
-        if armature_obj:
-            armature_obj.name = arm_name
-            if armature_obj.data:
-                armature_obj.data.name = arm_name
-            if transform_ref:
-                armature_obj.matrix_world = transform_ref.matrix_world.copy()
-            else:
-                armature_obj.rotation_euler[0] = math.radians(90.0)
-            if armature_obj.data:
-                armature_obj.data.display_type = "STICK"
-
-    if armature_obj is None:
-        return None, ean_local
-
-    return armature_obj, ean_local
+    armature_obj.xv2_armature.skeleton_id = str(int(ean.skeleton.skeleton_id))
+    armature_obj.xv2_armature.skeleton_flag = ean.skeleton.skeleton_flag
+    if transform_ref:
+        armature_obj.matrix_world = transform_ref.matrix_world.copy()
+    else:
+        orient_armature(armature_obj)
+    armature_obj.data.display_type = "STICK"
+    return armature_obj
 
 
 def _interp_component(
@@ -168,18 +108,12 @@ def _interp_component(
     return tuple(prev_vals[i] + (next_vals[i] - prev_vals[i]) * factor for i in range(4))
 
 
-def _prep_action(obj: bpy.types.Object, action_name: str) -> None:
+def _prep_action(obj: bpy.types.Object, action_name: str) -> bpy.types.Action:
     obj.animation_data_create()
     action = bpy.data.actions.new(action_name)
     obj.animation_data.action = action
     action.use_fake_user = True
-
-
-def _prep_action_data(data_block, action_name: str) -> None:
-    data_block.animation_data_create()
-    action = bpy.data.actions.new(action_name)
-    data_block.animation_data.action = action
-    action.use_fake_user = True
+    return action
 
 
 def _apply_camera_keyframes(camera: bpy.types.Object, anim: EANAnimation, action_name: str):
@@ -187,14 +121,7 @@ def _apply_camera_keyframes(camera: bpy.types.Object, anim: EANAnimation, action
     if node is None:
         return
 
-    _prep_action(camera, action_name)
-    data_action_name = f"{action_name}_data"
-    _prep_action_data(camera.data, data_action_name)
-
-    if camera.animation_data and camera.animation_data.action:
-        camera.animation_data.action.xv2_action.ean_index = anim.index
-    if camera.data and camera.data.animation_data and camera.data.animation_data.action:
-        camera.data.animation_data.action.xv2_action.ean_index = anim.index
+    _prep_action(camera, action_name).xv2_action.ean_index = anim.index
 
     pos_comp = _get_component(node, ComponentType.Position)
     scale_comp = _get_component(node, ComponentType.Scale)
@@ -208,17 +135,9 @@ def _apply_camera_keyframes(camera: bpy.types.Object, anim: EANAnimation, action
 
     if scale_comp:
         for keyframe in scale_comp.keyframes:
-            roll_deg = -math.degrees(keyframe.x)
-            fov_deg = math.degrees(keyframe.y)
-            camera.data.xv2_roll = roll_deg
-            camera.data.xv2_fov = fov_deg
-            camera.data.keyframe_insert(data_path="xv2_roll", frame=keyframe.frame_index)
-            camera.data.keyframe_insert(data_path="xv2_fov", frame=keyframe.frame_index)
-
-    if camera.animation_data and camera.animation_data.action:
-        camera.animation_data.action.name = action_name
-    if camera.data.animation_data and camera.data.animation_data.action:
-        camera.data.animation_data.action.name = data_action_name
+            fov_scale = math.degrees(keyframe.y) / CAMERA_FOV_AT_SCALE_1
+            camera.scale = (fov_scale, fov_scale, fov_scale)
+            camera.keyframe_insert(data_path="scale", frame=keyframe.frame_index)
 
 
 def _apply_target_keyframes(target: bpy.types.Object, anim: EANAnimation, action_name: str):
@@ -227,11 +146,8 @@ def _apply_target_keyframes(target: bpy.types.Object, anim: EANAnimation, action
     if node is None:
         return
 
-    _prep_action(target, action_name)
+    _prep_action(target, action_name).xv2_action.ean_index = anim.index
     target.rotation_mode = "XYZ"
-
-    if target.animation_data and target.animation_data.action:
-        target.animation_data.action.xv2_action.ean_index = anim.index
 
     comp = _get_component(node, ComponentType.Rotation) or _get_component(
         node, ComponentType.Position
@@ -241,24 +157,24 @@ def _apply_target_keyframes(target: bpy.types.Object, anim: EANAnimation, action
             target.location = _map_vec(keyframe.x, keyframe.y, keyframe.z)
             target.keyframe_insert(data_path="location", frame=keyframe.frame_index)
 
+    # EAN keeps the roll on the camera node. In Blender the target rotation rolls the view.
+    roll_comp = _get_component(cam_node, ComponentType.Scale) if cam_node else None
+    if roll_comp:
+        for keyframe in roll_comp.keyframes:
+            target.rotation_euler[1] = -keyframe.x
+            target.keyframe_insert(data_path="rotation_euler", index=1, frame=keyframe.frame_index)
+
 
 def create_camera_rig() -> tuple[bpy.types.Object, bpy.types.Object, bpy.types.Object]:
-    rig = bpy.data.objects.new("CameraRig", None)
-    rig.empty_display_type = "PLAIN_AXES"
-    rig.empty_display_size = 0.01
-    bpy.context.collection.objects.link(rig)
-
-    target = bpy.data.objects.new("CameraTarget", None)
-    target.empty_display_type = "PLAIN_AXES"
-    target.empty_display_size = 0.25
-    bpy.context.collection.objects.link(target)
-    target.parent = rig
+    collection = bpy.context.collection
+    rig = new_empty(collection, "CameraRig", 0.01)
+    target = new_empty(collection, CAMERA_TARGET_NAME, 0.25, rig)
 
     cam_data = bpy.data.cameras.new("Node")
     cam_obj = bpy.data.objects.new("Node", cam_data)
     cam_data.sensor_fit = "VERTICAL"
-    cam_data.sensor_width = 32.0
-    cam_data.sensor_height = 32.0
+    cam_data.sensor_width = CAMERA_SENSOR_SIZE
+    cam_data.sensor_height = CAMERA_SENSOR_SIZE
     bpy.context.collection.objects.link(cam_obj)
     cam_obj.parent = rig
 
@@ -268,41 +184,51 @@ def create_camera_rig() -> tuple[bpy.types.Object, bpy.types.Object, bpy.types.O
     track.up_axis = "UP_Y"
     track.use_target_z = True
 
+    # The track constraint uses the target Z axis as up, so rotating the target on Y rolls the view.
+    add_fov_driver(cam_obj)
+    return rig, target, cam_obj
+
+
+def track_target(cam_obj: bpy.types.Object) -> bpy.types.Object | None:
+    return next(
+        (con.target for con in cam_obj.constraints if con.type == "TRACK_TO" and con.target),
+        None,
+    )
+
+
+def add_fov_driver(cam_obj: bpy.types.Object) -> None:
+    cam_data = cam_obj.data
+    cam_data.driver_remove("lens")
     lens_driver = cam_data.driver_add("lens").driver
     lens_driver.type = "SCRIPTED"
-    lens_driver.expression = "(sensor*0.5)/tan(max(1e-6, radians(fov)*0.5))"
-    var_fov = lens_driver.variables.new()
-    var_fov.name = "fov"
-    var_fov.targets[0].id_type = "CAMERA"
-    var_fov.targets[0].id = cam_data
-    var_fov.targets[0].data_path = "xv2_fov"
+    lens_driver.expression = (
+        f"(sensor*0.5)/tan(max(1e-6, radians({CAMERA_FOV_AT_SCALE_1}*scale)*0.5))"
+    )
+    var_scale = lens_driver.variables.new()
+    var_scale.name = "scale"
+    var_scale.targets[0].id_type = "OBJECT"
+    var_scale.targets[0].id = cam_obj
+    var_scale.targets[0].data_path = "scale[0]"
     var_sensor = lens_driver.variables.new()
     var_sensor.name = "sensor"
     var_sensor.targets[0].id_type = "CAMERA"
     var_sensor.targets[0].id = cam_data
     var_sensor.targets[0].data_path = "sensor_height"
 
-    roll_driver = target.driver_add("rotation_euler", 1).driver
-    roll_driver.type = "SCRIPTED"
-    roll_driver.expression = "radians(roll)"
-    var_roll = roll_driver.variables.new()
-    var_roll.name = "roll"
-    var_roll.targets[0].id_type = "CAMERA"
-    var_roll.targets[0].id = cam_data
-    var_roll.targets[0].data_path = "xv2_roll"
 
-    return rig, target, cam_obj
-
-
-def import_cam_ean(path: str) -> list[bpy.types.Object]:
-    ean: EANFile = read_ean(path, link_skeleton=False)
+def import_cam_ean(path: str, unmirror: bool = False) -> list[bpy.types.Object]:
+    ean: EANFile = read_ean(path)
     if not ean.is_camera:
         return []
 
     rig, target, cam_obj = create_camera_rig()
+    if unmirror:
+        # Track To rebuilds an unmirrored camera rotation, so only the positions flip.
+        rig.scale.x = -1.0
     for anim in ean.animations:
-        _apply_camera_keyframes(cam_obj, anim, f"Node_{anim.name}")
-        _apply_target_keyframes(target, anim, f"Target_{anim.name}")
+        node_name, target_name = camera_action_names(anim.name)
+        _apply_camera_keyframes(cam_obj, anim, node_name)
+        _apply_target_keyframes(target, anim, target_name)
     return [rig, target, cam_obj]
 
 
@@ -311,14 +237,16 @@ def import_ean_animations(
     target_armature: bpy.types.Object | None = None,
     replace_armature: bool = False,
     preserve_bone_axes: bool = False,
+    pose_assets: bool = False,
 ) -> bpy.types.Object | None:
-    ean: EANFile = read_ean(path, link_skeleton=True)
+    ean: EANFile = read_ean(path)
     return import_ean_data(
         ean,
         source_path=path,
         target_armature=target_armature,
         replace_armature=replace_armature,
         preserve_bone_axes=preserve_bone_axes,
+        pose_assets=pose_assets,
     )
 
 
@@ -329,6 +257,7 @@ def import_ean_data(
     target_armature: bpy.types.Object | None = None,
     replace_armature: bool = False,
     preserve_bone_axes: bool = False,
+    pose_assets: bool = False,
 ) -> bpy.types.Object | None:
     if ean.is_camera:
         import_cam_ean(source_path)
@@ -350,45 +279,30 @@ def import_ean_data(
                 if mod.type == "ARMATURE" and getattr(mod, "object", None) is old_arm:
                     mod.object = new_arm
             for constraint in obj.constraints:
-                if hasattr(constraint, "target") and getattr(constraint, "target", None) is old_arm:
+                if getattr(constraint, "target", None) is old_arm:
                     constraint.target = new_arm
 
-    def _find_scd_sources(target_obj: bpy.types.Object) -> list[bpy.types.Object]:
-        sources: list[bpy.types.Object] = []
-        seen: set[str] = set()
-        for obj in bpy.data.objects:
-            if obj.type != "ARMATURE":
-                continue
-            if obj.xv2_armature.scd_target != target_obj:
-                continue
-            if obj.name not in seen:
-                sources.append(obj)
-                seen.add(obj.name)
-        return sources
-
     old_arm = target_armature if replace_armature else None
-    ean_arm_name = ean.skeleton.bones[0].name if ean.skeleton and ean.skeleton.bones else "Armature"
+    ean_arm_name = esk_armature_name(ean.skeleton)
 
-    arm_obj, ean_local = _get_rest_matrices(
+    arm_obj = _get_armature(
         ean,
         None if replace_armature else target_armature,
         transform_ref=target_armature if replace_armature else None,
         preserve_bone_axes=preserve_bone_axes,
     )
-    if arm_obj is None:
-        print("import_ean_animations: select an armature before importing.")
-        return None
 
-    if replace_armature and old_arm and arm_obj is not None:
-        scd_sources = _find_scd_sources(old_arm)
+    if replace_armature and old_arm:
+        scd_sources = [
+            obj
+            for obj in bpy.data.objects
+            if obj.type == "ARMATURE" and obj.xv2_armature.scd_target == old_arm
+        ]
         arm_data = old_arm.data
-        # Preserve the EAN armature naming instead of the previous armature name.
         arm_obj.name = ean_arm_name
-        if arm_obj.data:
-            arm_obj.data.name = ean_arm_name
+        arm_obj.data.name = ean_arm_name
         _relink_armature(old_arm, arm_obj)
         for scd_arm in scd_sources:
-            # Relink any SCD armatures that were targeting the old armature to the new one.
             with warn_on_error(
                 "Could not relink an SCD armature after replacing the EAN armature",
                 AttributeError,
@@ -411,11 +325,8 @@ def import_ean_data(
     action_prefix = arm_obj.name or ean_arm_name
     for anim in sorted(ean.animations, key=lambda a: a.index):
         anim_base = anim.name or f"Anim_{anim.index}"
-        action_name = f"{action_prefix}|{anim.index}|{anim_base}"
-        action = bpy.data.actions.new(action_name)
-        action.use_fake_user = True
-        arm_obj.animation_data_create()
-        arm_obj.animation_data.action = action
+        action_name = build_action_name(action_prefix, anim.index, anim_base)
+        action = _prep_action(arm_obj, action_name)
 
         anim_frames: set[int] = set()
         keyed_bones: set[str] = set()
@@ -431,12 +342,9 @@ def import_ean_data(
             scale_comp = _get_component(node, ComponentType.Scale)
 
             frames: set[int] = {0}
-            if pos_comp:
-                frames.update(keyframe.frame_index for keyframe in pos_comp.keyframes)
-            if rot_comp:
-                frames.update(keyframe.frame_index for keyframe in rot_comp.keyframes)
-            if scale_comp:
-                frames.update(keyframe.frame_index for keyframe in scale_comp.keyframes)
+            for comp in (pos_comp, rot_comp, scale_comp):
+                if comp:
+                    frames.update(keyframe.frame_index for keyframe in comp.keyframes)
 
             bone = pose_bone.bone
             if bone.parent is not None:
@@ -486,11 +394,23 @@ def import_ean_data(
                 pose_bone.scale = scl
                 pose_bone.keyframe_insert(data_path="scale", frame=frame)
 
-        if anim_frames:
+        if pose_assets and anim_frames == {0}:
+            # A pose asset keys only the bones it moves, so the other bones keep their pose.
+            action.asset_mark()
+            # fce.ean and fce.lip.ean use the same pose names. The tag shows the source file.
+            action.asset_data.tags.new(os.path.basename(source_path))
+        elif anim_frames:
             first_frame = min(anim_frames)
             identity_quat = mathutils.Quaternion((1.0, 0.0, 0.0, 0.0))
+            switch_bones = {switch_bone(switch) for switch in SWITCHES}
             for pose_bone in arm_obj.pose.bones:
                 if pose_bone.name in keyed_bones:
+                    continue
+                if is_rig_bone(pose_bone.name):
+                    # EAN data is FK, so the action keys every rig switch at FK.
+                    if pose_bone.name in switch_bones:
+                        pose_bone.location.x = 0.0
+                        pose_bone.keyframe_insert("location", index=0, frame=first_frame)
                     continue
                 pose_bone.rotation_mode = "QUATERNION"
                 pose_bone.location = (0.0, 0.0, 0.0)
@@ -503,6 +423,3 @@ def import_ean_data(
             action.frame_range = (min(anim_frames), max(anim_frames))
 
     return arm_obj
-
-
-__all__ = ["create_camera_rig", "import_cam_ean", "import_ean_animations", "import_ean_data"]

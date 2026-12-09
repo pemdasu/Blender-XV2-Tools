@@ -3,14 +3,17 @@ from __future__ import annotations
 import math
 import struct
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from ...utils import half_to_float, read_cstring
+from ...utils import read_cstring
 from ...utils.binary import u16, u32
 from ..consts import (
     EMA_ANIM_TYPE_OBJ,
     EMA_DEFAULT_POSITION,
     EMA_DEFAULT_ROTATION_EULER,
     EMA_DEFAULT_SCALE,
+    EMA_FLOAT16,
+    EMA_MAT_FLOAT32,
     EMA_SIGNATURE,
     EMA_TYPE_OBJ,
     INTERP_CUBIC,
@@ -63,7 +66,6 @@ class EMAAnimation:
     name: str
     index: int
     ema_type: int
-    float_precision: int
     end_frame: int
     nodes: list[EMANode] = field(default_factory=list)
 
@@ -80,22 +82,17 @@ class EMAFile:
 
 
 def parse_ema(path: str) -> EMAFile:
-    with open(path, "rb") as file_handle:
-        data = file_handle.read()
-    return parse_ema_bytes(data)
-
-
-def parse_ema_bytes(data: bytes) -> EMAFile:
+    data = Path(path).read_bytes()
     if u32(data, 0) != EMA_SIGNATURE:
         raise ValueError('EMA signature "#EMA" not found at offset 0.')
 
-    version = int(u32(data, 8))
-    skeleton_offset = int(u32(data, 12))
-    animation_count = int(u16(data, 16))
-    ema_type = int(u16(data, 18))
-    i_20 = int(u32(data, 20))
-    i_24 = int(u32(data, 24))
-    i_28 = int(u32(data, 28))
+    version = u32(data, 8)
+    skeleton_offset = u32(data, 12)
+    animation_count = u16(data, 16)
+    ema_type = u16(data, 18)
+    i_20 = u32(data, 20)
+    i_24 = u32(data, 24)
+    i_28 = u32(data, 28)
 
     skeleton: ESK_File | None = None
     if skeleton_offset > 0:
@@ -103,7 +100,7 @@ def parse_ema_bytes(data: bytes) -> EMAFile:
 
     animations: list[EMAAnimation] = []
     for animation_index in range(animation_count):
-        animation_offset = int(u32(data, 32 + (animation_index * 4)))
+        animation_offset = u32(data, 32 + (animation_index * 4))
         if animation_offset == 0:
             continue
         animations.append(
@@ -133,13 +130,13 @@ def _parse_animation(
     animation_index: int,
     skeleton: ESK_File | None,
 ) -> EMAAnimation:
-    end_frame = int(u16(data, animation_offset + 0))
-    command_count = int(u16(data, animation_offset + 2))
-    value_count = int(u32(data, animation_offset + 4))
-    animation_type = int(data[animation_offset + 8])
-    float_precision = int(u16(data, animation_offset + 10))
-    name_rel = int(u32(data, animation_offset + 12))
-    values_rel = int(u32(data, animation_offset + 16))
+    end_frame = u16(data, animation_offset + 0)
+    command_count = u16(data, animation_offset + 2)
+    value_count = u32(data, animation_offset + 4)
+    animation_type = data[animation_offset + 8]
+    float_precision = u16(data, animation_offset + 10)
+    name_rel = u32(data, animation_offset + 12)
+    values_rel = u32(data, animation_offset + 16)
 
     name = str(animation_index)
     if name_rel:
@@ -148,23 +145,21 @@ def _parse_animation(
         if parsed_name:
             name = parsed_name
 
-    values_offset = animation_offset + values_rel
     values: list[float] = []
-    for value_index in range(value_count):
-        if float_precision == 1:
-            values.append(half_to_float(u16(data, values_offset + (value_index * 2))))
-        elif float_precision in {0, 2}:
-            values.append(struct.unpack_from("<f", data, values_offset + (value_index * 4))[0])
-        else:
+    if value_count:
+        value_type = {EMA_FLOAT16: "e", EMA_MAT_FLOAT32: "f", 2: "f"}.get(float_precision)
+        if value_type is None:
             raise ValueError(f"Unsupported EMA float precision: {float_precision}")
+        values_offset = animation_offset + values_rel
+        values = list(struct.unpack_from(f"<{value_count}{value_type}", data, values_offset))
 
     nodes_by_name: dict[str, EMANode] = {}
     for command_index in range(command_count):
-        command_rel = int(u32(data, animation_offset + 20 + (command_index * 4)))
+        command_rel = u32(data, animation_offset + 20 + (command_index * 4))
         if command_rel == 0:
             continue
         command_offset = animation_offset + command_rel
-        bone_index = int(u16(data, command_offset + 0))
+        bone_index = u16(data, command_offset + 0)
 
         if skeleton is not None and 0 <= bone_index < len(skeleton.bones):
             bone_name = skeleton.bones[bone_index].name
@@ -178,40 +173,37 @@ def _parse_animation(
         name=name,
         index=animation_index,
         ema_type=animation_type,
-        float_precision=float_precision,
         end_frame=end_frame,
         nodes=list(nodes_by_name.values()),
     )
 
 
 def _parse_command(data: bytes, command_offset: int, values: list[float]) -> EMACommand:
-    parameter = int(data[command_offset + 2])
-    flags = int(data[command_offset + 3])
+    parameter = data[command_offset + 2]
+    flags = data[command_offset + 3]
     flags_a = flags & 0x0F
     flags_b = (flags >> 4) & 0x0F
     component = flags_a & 0x03
     no_interpolation = bool(flags_a & 0x04)
     int16_for_time = bool(flags_b & 0x02)
     int16_for_value_index = bool(flags_b & 0x04)
-    keyframe_count = int(u16(data, command_offset + 4))
-    index_offset = int(u16(data, command_offset + 6))
+    keyframe_count = u16(data, command_offset + 4)
+    index_offset = u16(data, command_offset + 6)
 
     keyframes: list[EMAKeyframe] = []
     for keyframe_index in range(keyframe_count):
         if int16_for_time:
-            time = int(u16(data, command_offset + 8 + (keyframe_index * 2)))
+            time = u16(data, command_offset + 8 + (keyframe_index * 2))
         else:
-            time = int(data[command_offset + 8 + keyframe_index])
+            time = data[command_offset + 8 + keyframe_index]
 
         base_index = 0
         interpolation = INTERP_LINEAR
         if int16_for_value_index:
-            base_index = int(u16(data, command_offset + index_offset + (keyframe_index * 4)))
-            interpolation = (
-                int(data[command_offset + index_offset + 3 + (keyframe_index * 4)]) & 0xC0
-            )
+            base_index = u16(data, command_offset + index_offset + (keyframe_index * 4))
+            interpolation = data[command_offset + index_offset + 3 + (keyframe_index * 4)] & 0xC0
         else:
-            packed = int(u16(data, command_offset + index_offset + (keyframe_index * 2)))
+            packed = u16(data, command_offset + index_offset + (keyframe_index * 2))
             base_index = packed & 0x3FFF
             interpolation_bits = packed & 0xC000
             if interpolation_bits == 0x4000:
@@ -220,19 +212,14 @@ def _parse_command(data: bytes, command_offset: int, values: list[float]) -> EMA
                 interpolation = INTERP_CUBIC
 
         value = values[base_index] if 0 <= base_index < len(values) else 0.0
-        control_point1 = 0.0
-        control_point2 = 0.0
-        if interpolation == INTERP_QUADRATIC:
-            cp1_index = base_index + 1
-            if cp1_index < len(values):
-                control_point1 = values[cp1_index]
-        elif interpolation == INTERP_CUBIC:
-            cp1_index = base_index + 1
-            cp2_index = base_index + 2
-            if cp1_index < len(values):
-                control_point1 = values[cp1_index]
-            if cp2_index < len(values):
-                control_point2 = values[cp2_index]
+        has_controlpoint_1 = interpolation in (INTERP_QUADRATIC, INTERP_CUBIC)
+        has_controlpoint_2 = interpolation == INTERP_CUBIC
+        control_point1 = (
+            values[base_index + 1] if has_controlpoint_1 and base_index + 1 < len(values) else 0.0
+        )
+        control_point2 = (
+            values[base_index + 2] if has_controlpoint_2 and base_index + 2 < len(values) else 0.0
+        )
 
         keyframes.append(
             EMAKeyframe(
@@ -283,15 +270,11 @@ def _evaluate_command(command: EMACommand | None, frame: int, default_value: flo
         next_keyframe = keyframe
         break
 
-    if previous_keyframe is None and next_keyframe is None:
-        return default_value
-    if previous_keyframe is None and next_keyframe is not None:
+    # The keyframes are not empty, so at least one of the two is set.
+    if previous_keyframe is None:
         return next_keyframe.value
-    if previous_keyframe is not None and next_keyframe is None:
+    if next_keyframe is None:
         return previous_keyframe.value
-
-    assert previous_keyframe is not None
-    assert next_keyframe is not None
     if next_keyframe.time <= previous_keyframe.time:
         return previous_keyframe.value
 
@@ -318,7 +301,8 @@ def _evaluate_command(command: EMACommand | None, frame: int, default_value: flo
 
 
 def _euler_degrees_to_quaternion(x_deg: float, y_deg: float, z_deg: float) -> RestTuple:
-    # Match Xv2CoreLib MathHelpers.EulerToQuaternion (roll=X, pitch=Y, yaw=Z in degrees).
+    # Same as Xv2CoreLib MathHelpers.EulerToQuaternion: roll is X, pitch is Y and yaw is Z, in
+    # degrees.
     roll = math.radians(x_deg)
     pitch = math.radians(y_deg)
     yaw = math.radians(z_deg)
@@ -339,16 +323,6 @@ def _euler_degrees_to_quaternion(x_deg: float, y_deg: float, z_deg: float) -> Re
         (cos_roll * cos_pitch * sin_yaw) - (sin_roll * sin_pitch * cos_yaw),
         (cos_roll * cos_pitch * cos_yaw) + (sin_roll * sin_pitch * sin_yaw),
     )
-
-
-def _to_ean_component_type(parameter: int) -> ComponentType | None:
-    if parameter == PARAM_POSITION:
-        return ComponentType.Position
-    if parameter == PARAM_ROTATION:
-        return ComponentType.Rotation
-    if parameter == PARAM_SCALE:
-        return ComponentType.Scale
-    return None
 
 
 def _build_ean_component(
@@ -372,10 +346,8 @@ def _build_ean_component(
             x, y, z, w = _euler_degrees_to_quaternion(x * w, y * w, z * w)
         keyframes.append(EANKeyframe(frame_index=frame, x=x, y=y, z=z, w=w))
 
-    component_type = _to_ean_component_type(parameter)
-    if component_type is None:
-        return None
-    return EANAnimationComponent(type=component_type, i_01=0, i_02=0, keyframes=keyframes)
+    # PARAM_POSITION, PARAM_ROTATION and PARAM_SCALE have the ComponentType values.
+    return EANAnimationComponent(type=ComponentType(parameter), i_01=0, i_02=0, keyframes=keyframes)
 
 
 def ema_obj_to_ean(ema_file: EMAFile) -> EANFile:
@@ -397,30 +369,16 @@ def ema_obj_to_ean(ema_file: EMAFile) -> EANFile:
         ean_nodes: list[EANNode] = []
         for node in animation.nodes:
             components: list[EANAnimationComponent] = []
-            position_component = _build_ean_component(
-                PARAM_POSITION,
-                node.commands,
-                EMA_DEFAULT_POSITION,
-                animation.end_frame,
-            )
-            rotation_component = _build_ean_component(
-                PARAM_ROTATION,
-                node.commands,
-                EMA_DEFAULT_ROTATION_EULER,
-                animation.end_frame,
-            )
-            scale_component = _build_ean_component(
-                PARAM_SCALE,
-                node.commands,
-                EMA_DEFAULT_SCALE,
-                animation.end_frame,
-            )
-            if position_component is not None:
-                components.append(position_component)
-            if rotation_component is not None:
-                components.append(rotation_component)
-            if scale_component is not None:
-                components.append(scale_component)
+            for parameter, default in (
+                (PARAM_POSITION, EMA_DEFAULT_POSITION),
+                (PARAM_ROTATION, EMA_DEFAULT_ROTATION_EULER),
+                (PARAM_SCALE, EMA_DEFAULT_SCALE),
+            ):
+                component = _build_ean_component(
+                    parameter, node.commands, default, animation.end_frame
+                )
+                if component is not None:
+                    components.append(component)
             if components:
                 ean_nodes.append(EANNode(bone_name=node.bone_name, components=components))
 
@@ -455,5 +413,4 @@ __all__ = [
     "EMANode",
     "ema_obj_to_ean",
     "parse_ema",
-    "parse_ema_bytes",
 ]
