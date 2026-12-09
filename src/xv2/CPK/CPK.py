@@ -154,11 +154,15 @@ def game_files(cpk_dir: str | Path) -> dict[str, tuple[str, int]]:
     return files
 
 
-def _archives(cpk_dir: str | Path) -> list[tuple[Path, CpkArchive]]:
+def cpk_paths(cpk_dir: str | Path) -> list[Path]:
     paths = [path for cpk_name in CPK_ORDER if (path := Path(cpk_dir) / cpk_name).is_file()]
     if not paths:
         raise FileNotFoundError(f"No XV2 CPK files in '{cpk_dir}'. Set the game CPK folder.")
-    return [(path, _open_archive(path, path.stat().st_mtime_ns)) for path in paths]
+    return paths
+
+
+def _archives(cpk_dir: str | Path) -> list[tuple[Path, CpkArchive]]:
+    return [(path, _open_archive(path, path.stat().st_mtime_ns)) for path in cpk_paths(cpk_dir)]
 
 
 # A TOC takes up to a second to read, so keep each one until its file changes.

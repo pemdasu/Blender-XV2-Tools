@@ -1,5 +1,6 @@
 from .CPK import (
     cpk_copies_dir,
+    cpk_paths,
     extract_game_file,
     extract_with_siblings,
     game_copies_dir,
@@ -12,6 +13,7 @@ from .CPK import (
 
 __all__ = [
     "cpk_copies_dir",
+    "cpk_paths",
     "extract_game_file",
     "extract_with_siblings",
     "game_copies_dir",

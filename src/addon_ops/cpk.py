@@ -14,6 +14,7 @@ from ..utils import game_cpk_dir
 from ..utils.blender_compat import layout_panel
 from ..xv2.CPK import (
     cpk_copies_dir,
+    cpk_paths,
     extract_with_siblings,
     game_copies_dir,
     game_files,
@@ -87,7 +88,7 @@ def _mirror_dir() -> Path:
 
 
 def _cpk_stamp(cpk_dir: str) -> str:
-    cpk_files = sorted(Path(cpk_dir).glob("*.cpk"))
+    cpk_files = cpk_paths(cpk_dir)
     return "\n".join([cpk_dir, *(f"{path.name} {path.stat().st_mtime_ns}" for path in cpk_files)])
 
 
@@ -197,19 +198,10 @@ def _fill_open_folders():
 def _load_and_open(window, area, cpk_dir: str, stamp: str):
     try:
         tree = _folder_tree(cpk_dir, stamp)
-        message = ""
-    except FileNotFoundError as error:
-        message = str(error)
-    window.cursor_set("DEFAULT")
-    window.workspace.status_text_set(None)
+    finally:
+        window.cursor_set("DEFAULT")
+        window.workspace.status_text_set(None)
     with bpy.context.temp_override(window=window, area=area):
-        if message:
-            bpy.context.window_manager.popup_menu(
-                lambda menu, _context: menu.layout.label(text=message),
-                title="Import Game File",
-                icon="ERROR",
-            )
-            return None
         _loaded_trees.clear()
         _loaded_trees[stamp] = tree
         bpy.ops.import_scene.xv2_game_file("INVOKE_DEFAULT")
@@ -264,7 +256,12 @@ class IMPORT_OT_game_file(Operator, ImportHelper):
 
     def invoke(self, context, event):
         cpk_dir = game_cpk_dir(context)
-        stamp = _cpk_stamp(cpk_dir)
+        # Blender 4.0 does not show a popup opened from a timer, so check the folder here.
+        try:
+            stamp = _cpk_stamp(cpk_dir)
+        except FileNotFoundError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
         tree = _loaded_trees.get(stamp)
         if tree is None:
             # Blender does not redraw while Python works, so show the message now and load the
