@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+
+- Import and export for BCS files
+- Edit panel for BCS files with adding, editing and removing partsets
+- A preview for showing BCS bone scale, and an apply button to bake the bone scale into a model for ESK and EMD export
+- Added edit for BCS SkeletonData
+- Added an import from CPK option, set the CPK folder in the addon preferences.
+- An "Use Game CPK Files" option to load missing ESK, EMM, EMB, DYT and NSK files if a loose data folder is missing these like revamp.
+- A control rig that allows for IK/FK toggles on limbs, it's still WIP so feedback is appreciated
+- An option to "unmirror" model imports to match how it would look in game, the export wont flip when you import with this.
+- fce.ean files can now import the animations as a Pose Library
+- Added a panel under the Shift+A add (on 2.7 controls) to create a new model with skeleton with HUM, HUF, MAM, MAF, NMC, FRI presets, an animation, camera or map objects.
+- Eyes can now preview eye movement with the iris bones.
+- Better support for EMO shaders
+- An option to preview the game outline under the "XV2 Display" tab in the sidebar panel
+- You can edit map collision meshes that have triangle mesh shapes.
+- Map colliders have their Physics and Breakable State values.
+- You can now change the FOV of the camera by scaling it and roll the CameraTarget to apply roll, similar to Unleashed's old camera rig.
+- Export support for emm files
+- Support for importing `.mat.ema` files with a WIP material preview
+
+### Fixed
+
+- EAN and EMA import now keep the skeleton ID of the original file.
+- Sometimes a material would import the wrong dyt bar
+
+### Changed
+
+- The add-on now work with any version above Blender 4.0.0 without a restriction.
+- The texture sampler editor is in Material > Xenoverse 2 EMD, next to the EMM material.
+- Internal code cleanup.
+
 ## 1.2.1
 
 ### Fixed
