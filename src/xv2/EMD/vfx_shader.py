@@ -1,9 +1,16 @@
 import bpy
 
+from .material_sync import (
+    COLOR_LAYER,
+    EMB_SAMPLER_NODE,
+    UV_MAP,
+    UV_MAP_2,
+    VFX_GROUP_NODE,
+    VFX_SAMPLER1_NODE,
+    VFX_UV_NODE,
+)
+
 VFX_TEMPLATE = "vfx_shader"
-VFX_GROUP_NODE = "XV2_VFX"
-VFX_UV_NODE = "XV2_VFX_UV"
-VFX_SAMPLER1_NODE = "XV2_VFX_SAMPLER1"
 _SHADER_GROUP = "XV2_VFX_SHADER"
 _UV_GROUP = "XV2_VFX_UV"
 
@@ -50,11 +57,6 @@ _UV_INPUTS = (
     ("Tile1V", 1.0),
     ("ScrollTime", 1.0),
 )
-
-
-def is_vfx_shader(shader_name: str) -> bool:
-    name = shader_name.upper()
-    return name.startswith(("T1_VFX", "T2_VFX"))
 
 
 class _Builder:
@@ -115,11 +117,7 @@ class _Builder:
         return node.outputs[0]
 
     def mix_shader(self, factor, a, b) -> bpy.types.NodeSocket:
-        node = self.node("ShaderNodeMixShader")
-        self._feed(node.inputs[0], factor)
-        self._feed(node.inputs[1], a)
-        self._feed(node.inputs[2], b)
-        return node.outputs[0]
+        return self.shader("ShaderNodeMixShader", {0: factor, 1: a, 2: b})
 
 
 def _new_group(name: str) -> tuple[bpy.types.NodeTree, bpy.types.Node, bpy.types.Node]:
@@ -243,7 +241,7 @@ def build_vfx_material(mat: bpy.types.Material) -> None:
     uv_group.name = VFX_UV_NODE
     uv_group.node_tree = bpy.data.node_groups.get(_UV_GROUP) or _build_uv_group()
     uv_group.location = (-700, 0)
-    for slot, uv_name in enumerate(("UVMap", "UVMap_2")):
+    for slot, uv_name in enumerate((UV_MAP, UV_MAP_2)):
         uv_map = nodes.new("ShaderNodeUVMap")
         uv_map.uv_map = uv_name
         uv_map.location = (-950, -200 * slot)
@@ -254,7 +252,7 @@ def build_vfx_material(mat: bpy.types.Material) -> None:
     shader.node_tree = bpy.data.node_groups.get(_SHADER_GROUP) or _build_shader_group()
     shader.location = (0, 0)
 
-    samplers = (("XV2_EMB_SAMPLER", "EMB"), (VFX_SAMPLER1_NODE, "EMB1"))
+    samplers = ((EMB_SAMPLER_NODE, "EMB"), (VFX_SAMPLER1_NODE, "EMB1"))
     for slot, (node_name, prefix) in enumerate(samplers):
         tex = nodes.new("ShaderNodeTexImage")
         tex.name = node_name
@@ -264,7 +262,7 @@ def build_vfx_material(mat: bpy.types.Material) -> None:
         links.new(tex.outputs["Alpha"], shader.inputs[f"{prefix}_A"])
 
     vertex_color = nodes.new("ShaderNodeVertexColor")
-    vertex_color.layer_name = "Col"
+    vertex_color.layer_name = COLOR_LAYER
     vertex_color.location = (-400, -500)
     links.new(vertex_color.outputs["Color"], shader.inputs["VertexColor"])
     links.new(vertex_color.outputs["Alpha"], shader.inputs["VertexAlpha"])
@@ -272,70 +270,3 @@ def build_vfx_material(mat: bpy.types.Material) -> None:
     output = nodes.new("ShaderNodeOutputMaterial")
     output.location = (300, 0)
     links.new(shader.outputs["Shader"], output.inputs["Surface"])
-
-
-def add_time_driver(owner, path: str, index: int, expression: str) -> None:
-    """Drive a value from scene time. `frame`, `fps` and `fps_base` are available."""
-    driver = owner.driver_add(path, index).driver
-    driver.type = "SCRIPTED"
-    while driver.variables:
-        driver.variables.remove(driver.variables[0])
-    for variable_name, data_path in (("fps", "render.fps"), ("fps_base", "render.fps_base")):
-        variable = driver.variables.new()
-        variable.name = variable_name
-        variable.targets[0].id_type = "SCENE"
-        variable.targets[0].id = bpy.context.scene
-        variable.targets[0].data_path = data_path
-    driver.expression = expression
-
-
-def apply_vfx_settings(
-    mat: bpy.types.Material,
-    shader_name: str,
-    params: dict[str, float],
-    sampler_defs,
-) -> None:
-    nodes = mat.node_tree.nodes
-    shader = nodes.get(VFX_GROUP_NODE)
-    uv_group = nodes.get(VFX_UV_NODE)
-    if shader is None or uv_group is None:
-        return
-    name = shader_name.upper()
-
-    for slot, sampler in enumerate(sampler_defs[:2]):
-        uv_group.inputs[f"Tile{slot}U"].default_value = float(sampler.scale_u)
-        uv_group.inputs[f"Tile{slot}V"].default_value = float(sampler.scale_v)
-
-    # Non-MTN shaders scroll by speed * effect time. MTN shaders use TexScrl as an offset.
-    time_socket = uv_group.inputs["ScrollTime"]
-    if "_MTN" in name:
-        if mat.node_tree.animation_data and mat.node_tree.animation_data.drivers:
-            time_socket.driver_remove("default_value")
-        time_socket.default_value = 1.0
-    else:
-        add_time_driver(time_socket, "default_value", -1, "frame * fps_base / fps")
-
-    shader.inputs["UseTex1"].default_value = float(name.startswith("T2_VFX"))
-    alpha_blend = params.get("AlphaBlend", 0.0) == 1.0
-    blend_type = int(params.get("AlphaBlendType", 0.0)) if alpha_blend else 0
-    shader.inputs["BlendType"].default_value = float(blend_type)
-
-    if bpy.app.version >= (4, 2, 0):
-        mat.surface_render_method = "BLENDED" if alpha_blend else "DITHERED"
-    else:
-        mat.blend_method = "BLEND" if alpha_blend else "HASHED"
-    two_sided = params.get("BackFace", 0.0) == 1.0 or params.get("TwoSidedRender", 0.0) == 1.0
-    mat.use_backface_culling = not two_sided
-    mat.show_transparent_back = False
-
-
-__all__ = [
-    "VFX_GROUP_NODE",
-    "VFX_SAMPLER1_NODE",
-    "VFX_TEMPLATE",
-    "VFX_UV_NODE",
-    "add_time_driver",
-    "apply_vfx_settings",
-    "build_vfx_material",
-    "is_vfx_shader",
-]
